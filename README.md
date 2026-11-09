@@ -140,7 +140,7 @@ did:key:z6Mk<nid>   # an identity: blocked, and every repo it is a delegate of i
 
 `--apply` prunes and blocks every repo and identity listed, regardless of age, size, seed count or an unfinished fetch. An identity's patches and comments in repos it is not a delegate of get none of those repos pruned. An identity that is a delegate of a pinned, private, kept or your own repo is not blocked. Denied repos do not count toward the runaway caps or the hold-back, but a run the caps stop neither prunes nor blocks any of them.
 
-Removing a line does not undo its blocks. For a repo, run `rad unseed <rid>` and then `rad seed <rid>`, because an `--apply` run blocks again a repo it pruned that has no seeding policy left. For an identity, run `rad unfollow <nid>`.
+Removing a line is not enough to undo its blocks. For a repo, also run `rad unseed <rid>` and then `rad seed <rid>`. For an identity, also run `rad unfollow <nid>`.
 
 #### Copies of denied files
 
@@ -212,9 +212,9 @@ The thresholds above are the **relaxed** values. As the disk fills, they tighten
 | `REL_PCTL`           | 95              | 50                 |
 | `MIN_OTHER_SEEDS`    | 3               | 1                  |
 
-The run's output header prints the live pressure and the effective thresholds. Pressure is read once, at the start of a run, and counts the quarantine copies that run will purge as free. Pressure reads free space on the whole disk, so a large log or cache also makes a run prune harder.
+The run's output header prints the live pressure and the effective thresholds. Pressure is read once, at the start of a run, and counts the quarantine copies that run will purge as free.
 
-Under pressure, the size (B) and stale (C) rules prune only enough to bring free space back to the relaxed threshold plus `PRUNE_TARGET_MARGIN_GB` (10 GB), biggest repos first, so the last one can overshoot the target by its own size. Every other repo the run prunes counts toward that, and so does each copy still in the quarantine, since it comes free within `QUARANTINE_DAYS`. A second run in the same week does not prune again for the space the first run's copies give back. The rest of their candidates wait for a later run, and the output says how many. A larger margin means fewer runs that prune for space, each pruning more.
+Under pressure, the size (B) and stale (C) rules stop once free space would be back at the relaxed threshold plus `PRUNE_TARGET_MARGIN_GB` (10 GB). On a 100 GB disk with 15 GB free, that is 30 GB, so they prune their biggest repos until 15 GB is freed, and the rest wait for a later run. Repos the other rules prune and copies already in the quarantine count toward those 15 GB.
 
 ## Safety and recovery
 
@@ -225,8 +225,7 @@ Under pressure, the size (B) and stale (C) rules prune only enough to bring free
 - **A rule that suddenly plans far more repos than usual is held back.** An unattended run holds back a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. Its repos stay in storage, the other rules go ahead, and the run exits 4. A dry run shows what would be held, and `--force` or a `y` at the prompt gets past it. The spam-batch (D) and media (F) rules usually prune nothing, so a sudden batch of more than 20 repos from one of them waits for `--force` or a `y`.
 - **Freshness guard** skips any repo whose storage directory was written within `FRESH_GUARD_DAYS` (2), which is what a fetch still arriving looks like.
 - **Blind scans abort.** When more than `MAX_SCAN_FAIL_PCT` (10%) of the repos in storage cannot be read, the run stops with exit 5 instead of printing a small plan.
-- **The tool lifts only blocks it made**, at most once per repo. A repo the size (B) or stale (C) rule pruned again comes back on each push from its delegates ([more](#blocks-the-tool-lifts-on-its-own)).
-- **A block a late `rad unseed` removed is put back.** On a stalled node, the `rad unseed` before a block can run after it and delete it. An `--apply` run blocks again any repo rad-prune pruned that has no seeding policy left and has not been fetched back into storage, and logs a `# reblocked:` line. A `rad unseed` run by hand on such a repo is undone the same way, so follow it with `rad seed`. A repo already fetched back is judged by the rules again.
+- **The tool lifts only blocks it made**, at most once per repo, except a repo pruned by the size (B) or stale (C) rule, which comes back on each push from its delegates ([more](#blocks-the-tool-lifts-on-its-own)).
 - **Audit log** records every prune, every block and every lifted block, with the evidence behind it.
 
 For each selected repo, in this order:
@@ -270,7 +269,7 @@ rad unseed <rid>
 rad seed  <rid>
 ```
 
-`rad seed` on its own leaves a blocked repo blocked, even though it prints a success line. `rad unseed` drops the block. Run both, because the next `--apply` run blocks again a pruned repo left with no seeding policy at all.
+`rad seed` on its own leaves a blocked repo blocked, even though it prints a success line. `rad unseed` drops the block. Run both.
 
 ```sh
 # every repo in a given run's plan, from that run's audit log
@@ -398,7 +397,7 @@ Every setting is an environment variable. Defaults shown.
 | `DISK_AWARE`                               | `1`         | `0` turns off [disk pressure](#disk-pressure) and every check of free space: thresholds keep their relaxed values as the disk fills, and the size (B) and stale (C) rules prune at any free space |
 | `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above this much free: no pressure          |
 | `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At/below `min()` of these: full pressure         |
-| `PRUNE_TARGET_MARGIN_GB`                   | `10`        | GB above the relaxed threshold that the size (B) and stale (C) rules prune back to under pressure, then stop. The undo lifts their blocks only while free space stays above the same line |
+| `PRUNE_TARGET_MARGIN_GB`                   | `10`        | How far above the relaxed threshold, in GB, the size (B) and stale (C) rules free space under pressure before they stop |
 | `*_AGG`, e.g. `STALE_YEARS_DAYS_AGG`       | per knob    | Full-pressure endpoint for each knob that scales (defaults in the script, next to the knob) |
 
 ```sh
