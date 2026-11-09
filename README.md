@@ -140,7 +140,7 @@ did:key:z6Mk<nid>   # an identity: blocked, and every repo it is a delegate of i
 
 `--apply` prunes and blocks every repo and identity listed, regardless of age, size, seed count or an unfinished fetch. An identity's patches and comments in repos it is not a delegate of get none of those repos pruned. An identity that is a delegate of a pinned, private, kept or your own repo is not blocked. Denied repos do not count toward the runaway caps or the hold-back, but a run the caps stop neither prunes nor blocks any of them.
 
-Removing a line does not undo its blocks. Run `rad unseed <rid>` or `rad unfollow <nid>`.
+Removing a line does not undo its blocks. For a repo, run `rad unseed <rid>` and then `rad seed <rid>`, because an `--apply` run blocks again a repo it pruned that has no seeding policy left. For an identity, run `rad unfollow <nid>`.
 
 #### Copies of denied files
 
@@ -214,6 +214,8 @@ The thresholds above are the **relaxed** values. As the disk fills, they tighten
 
 The run's output header prints the live pressure and the effective thresholds. Pressure is read once, at the start of a run, and counts the quarantine copies that run will purge as free. Pressure reads free space on the whole disk, so a large log or cache also makes a run prune harder.
 
+Under pressure, the size (B) and stale (C) rules prune only enough to bring free space back to the relaxed threshold plus `PRUNE_TARGET_MARGIN_GB` (10 GB), biggest repos first, so the last one can overshoot the target by its own size. Every other repo the run prunes counts toward that, and so does each copy still in the quarantine, since it comes free within `QUARANTINE_DAYS`. A second run in the same week does not prune again for the space the first run's copies give back. The rest of their candidates wait for a later run, and the output says how many. A larger margin means fewer runs that prune for space, each pruning more.
+
 ## Safety and recovery
 
 - **Dry run by default.** Nothing is pruned, and nothing on the deny list is blocked, without `--apply`. A peer or identity that the parasite-peer (G) or malware (H) rule named is blocked only under `--block-peers`.
@@ -223,7 +225,8 @@ The run's output header prints the live pressure and the effective thresholds. P
 - **A rule that suddenly plans far more repos than usual is held back.** An unattended run holds back a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. Its repos stay in storage, the other rules go ahead, and the run exits 4. A dry run shows what would be held, and `--force` or a `y` at the prompt gets past it. The spam-batch (D) and media (F) rules usually prune nothing, so a sudden batch of more than 20 repos from one of them waits for `--force` or a `y`.
 - **Freshness guard** skips any repo whose storage directory was written within `FRESH_GUARD_DAYS` (2), which is what a fetch still arriving looks like.
 - **Blind scans abort.** When more than `MAX_SCAN_FAIL_PCT` (10%) of the repos in storage cannot be read, the run stops with exit 5 instead of printing a small plan.
-- **The tool lifts only blocks it made**, at most once per repo ([more](#blocks-the-tool-lifts-on-its-own)).
+- **The tool lifts only blocks it made**, at most once per repo. A repo the size (B) or stale (C) rule pruned again comes back on each push from its delegates ([more](#blocks-the-tool-lifts-on-its-own)).
+- **A block a late `rad unseed` removed is put back.** On a stalled node, the `rad unseed` before a block can run after it and delete it. An `--apply` run blocks again any repo rad-prune pruned that has no seeding policy left and has not been fetched back into storage, and logs a `# reblocked:` line. A `rad unseed` run by hand on such a repo is undone the same way, so follow it with `rad seed`. A repo already fetched back is judged by the rules again.
 - **Audit log** records every prune, every block and every lifted block, with the evidence behind it.
 
 For each selected repo, in this order:
@@ -267,7 +270,7 @@ rad unseed <rid>
 rad seed  <rid>
 ```
 
-`rad seed` on its own leaves a blocked repo blocked, even though it prints a success line. `rad unseed` drops the block.
+`rad seed` on its own leaves a blocked repo blocked, even though it prints a success line. `rad unseed` drops the block. Run both, because the next `--apply` run blocks again a pruned repo left with no seeding policy at all.
 
 ```sh
 # every repo in a given run's plan, from that run's audit log
@@ -288,7 +291,7 @@ Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts
 
 A repo still in the quarantine goes back into storage, and a later run judges it. A deleted one is judged once this node fetches it again. Under a default seeding policy of `allow`, the node seeds both and fetches a deleted one by itself.
 
-A run lifts a block at most once per repo, and never one the audit log records as blocked before the prune. Unless the repo is in the quarantine and in `keep.txt`, it also never lifts the block on a repo:
+A run lifts a block at most once per repo, and never one the audit log records as blocked before the prune. The exception is a repo the size (B) or stale (C) rule pruned again after a lift, with its delegates recorded. A push from one of those delegates lifts it again, each time. Those rules prune a repo for being idle, which such a push disproves. With `DISK_AWARE=1`, such a lift waits until free space would stay above the relaxed threshold plus `PRUNE_TARGET_MARGIN_GB`. Unless the repo is in the quarantine and in `keep.txt`, it also never lifts the block on a repo:
 
 - that the deny list pruned, or that `deny.txt` names by its id;
 - one of whose delegates `deny.txt` names, when the audit log or the quarantined copy names the delegates;
@@ -395,6 +398,7 @@ Every setting is an environment variable. Defaults shown.
 | `DISK_AWARE`                               | `1`         | `0` turns off [disk pressure](#disk-pressure) and every check of free space: thresholds keep their relaxed values as the disk fills, and the size (B) and stale (C) rules prune at any free space |
 | `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above this much free: no pressure          |
 | `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At/below `min()` of these: full pressure         |
+| `PRUNE_TARGET_MARGIN_GB`                   | `10`        | GB above the relaxed threshold that the size (B) and stale (C) rules prune back to under pressure, then stop. The undo lifts their blocks only while free space stays above the same line |
 | `*_AGG`, e.g. `STALE_YEARS_DAYS_AGG`       | per knob    | Full-pressure endpoint for each knob that scales (defaults in the script, next to the knob) |
 
 ```sh
@@ -422,7 +426,7 @@ To have the same job act on the parasite-peer rule (G) as well, add `--block-pee
 
 Anything this tool does is written to `$RAD_HOME/prune-audit/` (default `~/.radicle/prune-audit/`). A dry run writes the last run's evidence, the creation-date ledger and the scan cache; the rest is written only by a run that acts:
 
-- **`prune-<UTC-timestamp>.log`**: one file per acting run, listing every repo it goes on to prune, written before any is removed, tab-separated (rid, size, other-seed count, last activity, reason, name, the date the matching rule measured, any threshold that repo only just cleared), plus peer and identity blocks made under `--block-peers` with the evidence behind each. `#` lines record each pruned repo's delegates (`# delegates:`), each pruned repo that was already blocked (`# was-blocked:`), each repo the run blocked but could not remove (`# prune-failed:`), the identities each `malware-op` repo was pruned for (`# malware-op:`), each block the run lifted (`# unblocked:`), and, last, the run's exit code (`# exit`).
+- **`prune-<UTC-timestamp>.log`**: one file per acting run, listing every repo it goes on to prune, written before any is removed, tab-separated (rid, size, other-seed count, last activity, reason, name, the date the matching rule measured, any threshold that repo only just cleared), plus peer and identity blocks made under `--block-peers` with the evidence behind each. `#` lines record each pruned repo's delegates (`# delegates:`), each pruned repo that was already blocked (`# was-blocked:`), each repo the run blocked but could not remove (`# prune-failed:`), the identities each `malware-op` repo was pruned for (`# malware-op:`), each block the run lifted (`# unblocked:`), each lost block it put back (`# reblocked:`), and, last, the run's exit code (`# exit`).
 - **`quarantine/<rid>`**: every pruned repo, held for `QUARANTINE_DAYS` ([more](#quarantine)).
 - **`keep.txt`**: repos never pruned ([more](#quarantine)).
 - **`deny.txt`**: repos and identities to prune and block on sight ([more](#deny-list)). The tool only reads it. The audit log names the entry each repo was pruned for on a `# denied:` line, and records each new block of an identity, or of a repo not yet fetched, on a `blocked-denied` line.

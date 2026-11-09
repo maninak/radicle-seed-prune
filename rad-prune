@@ -549,6 +549,9 @@ PRESSURE_RELAX_PCT="${PRESSURE_RELAX_PCT:-20}"   # >= max(pct,gb) free  -> press
 PRESSURE_RELAX_GB="${PRESSURE_RELAX_GB:-20}"
 PRESSURE_CRIT_PCT="${PRESSURE_CRIT_PCT:-10}"     # <= min(pct,gb) free -> pressure 1 (max)
 PRESSURE_CRIT_GB="${PRESSURE_CRIT_GB:-2}"
+# GB above the relaxed free-space threshold that rules B and C prune back to, then stop. Larger
+# means rarer, bigger prunes. 0 stops them just past the threshold.
+PRUNE_TARGET_MARGIN_GB="${PRUNE_TARGET_MARGIN_GB:-10}"
 # GB of free space that may vanish since the last run history.log records, beyond what storage
 # and the quarantine grew by, before a warning that something else is filling the disk.
 # Pressure reads one sample of free space, so a cache filling the disk for a few hours steers a
@@ -1403,8 +1406,9 @@ for knob in ABS_SIZE_FLOOR_MB REL_PCTL OUTLIER_STALE_DAYS JUNK_STALE_DAYS STALE_
             PARASITE_MIN_REPOS PARASITE_MIN_BYTES PARASITE_TEXT_MAX_BYTES \
             MAX_PRUNE_COUNT MAX_PRUNE_GB RATCHET_FACTOR RATCHET_RUNS RATCHET_FLOOR \
             MAX_SCAN_FAIL_PCT PRESSURE_RELAX_PCT PRESSURE_RELAX_GB PRESSURE_CRIT_PCT \
-            PRESSURE_CRIT_GB ABS_SIZE_FLOOR_MB_AGG REL_PCTL_AGG OUTLIER_STALE_DAYS_AGG \
-            JUNK_STALE_DAYS_AGG SPAM_STALE_DAYS_AGG STALE_YEARS_DAYS_AGG MIN_OTHER_SEEDS_AGG \
+            PRESSURE_CRIT_GB PRUNE_TARGET_MARGIN_GB ABS_SIZE_FLOOR_MB_AGG REL_PCTL_AGG \
+            OUTLIER_STALE_DAYS_AGG JUNK_STALE_DAYS_AGG SPAM_STALE_DAYS_AGG STALE_YEARS_DAYS_AGG \
+            MIN_OTHER_SEEDS_AGG \
             QUARANTINE_DAYS UNDO_MAX_COUNT UNDO_MAX_GB PLAN_COLLAPSE_ROWS NEAR_PCT JOBS; do
   case "${!knob}" in
     0) ;;
@@ -1605,6 +1609,19 @@ quar_expired() {
     born=$(stat -c %Y "$d" 2>/dev/null) || continue    # it can vanish under a parallel purge
     [ -n "$born" ] || continue
     [ "$born" -le "$quar_cut" ] && printf '%s\n' "$d"
+  done
+}
+# Prints every quarantined repo still inside its window, which a later purge frees. A kept
+# repo is left out, since it never falls due. Prints nothing when keep.txt is unreadable.
+quar_in_window() {
+  local d born kept
+  kept=$(keep_ids) || return 0
+  for d in "$quar"/z*; do
+    [ -d "$d" ] || continue
+    quar_kept "$d" "$kept" && continue
+    born=$(stat -c %Y "$d" 2>/dev/null) || continue
+    [ -n "$born" ] || continue
+    [ "$born" -gt "$quar_cut" ] && printf '%s\n' "$d"
   done
 }
 # Deletes what is past its window. An --apply run calls it once nothing can stop the run, so
@@ -1958,7 +1975,9 @@ header_line home "$RAD_HOME   audit $AUDIT_DIR"
 # README names the rest.
 free_gb=$(awk  -v a="$disk_avail" 'BEGIN{printf "%.1f",a/1e9}')
 free_pct=$(awk -v a="$disk_avail" -v t="$disk_total" 'BEGIN{printf "%.1f",(t>0)?100*a/t:0}')
-press_pct=$(awk -v p="$p" 'BEGIN{printf "%.0f",p*100}')
+# One decimal under 1%, where rules B and C already act and a whole number would read 0%.
+press_pct=$(awk -v p="$p" 'BEGIN { x = p * 100
+  if (x > 0 && x < 1) printf "%.1f", x; else printf "%.0f", x }')
 relax_gb=$(awk -v r="$relax_free" 'BEGIN{printf "%.0f",r/1e9}')
 crit_gb=$(awk  -v c="$crit_free" 'BEGIN{printf "%.0f",c/1e9}')
 due_note=""
@@ -2437,7 +2456,7 @@ open_audit() {
   audit=$name
   { printf '# %s\n' \
       "What one rad prune run removed from storage or blocked, one repo per row, and the" \
-      "blocks it lifted, on # unblocked: lines." \
+      "blocks it lifted, on # unblocked: lines, or put back, on # reblocked: lines." \
       "A repo in the quarantine can be put back: rad prune quarantine restore <rid>"
     printf '# %s  version=%s  pressure=%s%%  rules=%s\n' \
            "$run_ts" "$VERSION" "$press_pct" "$rules_live"; } > "$audit"
@@ -2468,9 +2487,17 @@ size_bytes() {
 }
 
 # Every audit log, oldest first, folded to one row per repo this tool pruned: rid, reason,
-# size, when and by which version of the newest prune, the delegates line ("-" if none), and
-# 1 when the block is not this tool's to lift: lifted once already, or blocked before the
-# prune ("# was-blocked:").
+# size, when and by which version of the newest prune, the delegates line ("-" if none),
+# whether this tool may lift the block:
+#   0  yes, for any reason the undo has
+#   1  no: blocked before the prune ("# was-blocked:"), or lifted once already
+#   2  yes again: lifted once, then pruned again by rule B or C with its delegates recorded.
+#      A delegate's push lifts it. B and C prune a repo for being idle, which such a push
+#      disproves. Each such lift draws on the room B and C lifts share, so
+#      it never brings the seed back under pressure. Every other rule judges content, which a
+#      push could be used to replay, so its one lift stays one.
+# and whether the block standing now is this tool's (1) or not (0): not blocked before the
+# prune, and pruned again after any lift.
 undo_fold() {
   local f logs=()
   for f in "$AUDIT_DIR"/prune-*.log; do [ -r "$f" ] && logs+=("$f"); done
@@ -2484,16 +2511,26 @@ undo_fold() {
       next
     }
     /^# delegates: rad:z/ { split($0, w, " "); dl[substr(w[3], 5)] = w[4]; next }
-    /^# (unblocked|was-blocked): rad:z/ {
-      split($0, w, " "); nolift[substr(w[3], 5)] = 1; next
+    /^# was-blocked: rad:z/ { split($0, w, " "); notours[substr(w[3], 5)] = 1; next }
+    /^# unblocked: rad:z/ {
+      split($0, w, " "); rid = substr(w[3], 5); lifted[rid] = 1; repruned[rid] = 0; next
     }
     /^#/ { next }
     $1 ~ /^z[1-9A-HJ-NP-Za-km-z]+$/ && $5 != "" {
       reason[$1] = $5; size[$1] = $2 + 0; at[$1] = when; ver[$1] = by; dl[$1] = "-"
+      if ($1 in lifted) repruned[$1] = 1
     }
-    END { for (r in reason)
-            printf "%s\t%s\t%.0f\t%s\t%s\t%s\t%d\n",
-                   r, reason[r], size[r], at[r], ver[r], dl[r], nolift[r] + 0 }' "${logs[@]}"
+    END { for (r in reason) {
+            may = 0
+            if (r in lifted) {
+              space = reason[r] == "size-outlier" || reason[r] == "stale"
+              may = (repruned[r] && space && dl[r] != "-") ? 2 : 1
+            }
+            if (r in notours) may = 1
+            ours = !(r in notours) && (!(r in lifted) || repruned[r])
+            printf "%s\t%s\t%.0f\t%s\t%s\t%s\t%d\t%d\n",
+                   r, reason[r], size[r], at[r], ver[r], dl[r], may, ours
+          } }' "${logs[@]}"
 }
 undo_fold | sort > "$tmp/undo-fold"
 # A log the run cannot read takes its verdicts and its "# unblocked:" lines with it, so a block
@@ -2572,7 +2609,7 @@ blocked_now() {
 if [ "$UNDO" = 1 ] && [ "$deny_unreadable" = 0 ] && [ -s "$tmp/undo-fold" ]; then
   if blocked_now > "$tmp/undo-blocked"; then
     # Once every block in the logs is lifted or someone else's, an empty listing is expected.
-    nliftable=$(awk -F'\t' '$7 == 0' "$tmp/undo-fold" | wc -l)
+    nliftable=$(awk -F'\t' '$7 != 1' "$tmp/undo-fold" | wc -l)
     [ -s "$tmp/undo-blocked" ] || [ "$nliftable" = 0 ] \
       || echo "# WARN '$RAD seed' listed no blocked repo, while the audit logs name" \
               "$nliftable repo(s) rad-prune pruned and blocked. No block is lifted this run." >&2
@@ -2581,6 +2618,76 @@ if [ "$UNDO" = 1 ] && [ "$deny_unreadable" = 0 ] && [ -s "$tmp/undo-fold" ]; the
          "$(head -c 200 "$tmp/seed-err" | LC_ALL=C tr -c '[:print:]' ' ')" >&2
   fi
 fi
+
+# Blocks a late unseed removed. A prune runs `rad unseed`, then `rad block`. On a stalled node
+# the unseed can time out, stay queued in the node, and run after the block, deleting it, so a
+# default "allow" policy fetches the repo again. A repo this tool pruned and still holds the
+# block for (never lifted, not blocked before the prune), that now has no policy row at all and
+# has not been fetched back into storage, is blocked again by --apply. One fetched back is
+# left to the rules, which judge it again. Any row, seed or block, is someone's choice and
+# stays, and so does a repo pinned, private, our own or kept. A listing that fails or names no
+# repo at all, or an unreadable log that may hold a lift, re-blocks nothing, with a WARN.
+# Only rows whose block is still this tool's are looked for, so a seed whose every block was
+# lifted asks the node nothing.
+: > "$tmp/lost-blocks"
+nours=$(awk -F'\t' '$8 == 1' "$tmp/undo-fold" | wc -l)
+if [ "$nours" -gt 0 ]; then
+  lost_unchecked=""
+  if [ "$nlogunread" != 0 ]; then
+    lost_unchecked="an audit log is unreadable and may hold a lift"
+  elif ! "$RAD" seed > "$tmp/seed-any" 2>/dev/null; then
+    lost_unchecked="'$RAD seed' failed"
+  else
+    grep -oE 'rad:z[1-9A-HJ-NP-Za-km-z]+' "$tmp/seed-any" | cut -c5- | sort -u \
+      > "$tmp/policy-rids" || true
+    if [ ! -s "$tmp/policy-rids" ]; then
+      lost_unchecked="'$RAD seed' listed no repo, while $nours repo(s) rad-prune pruned"
+      lost_unchecked="$lost_unchecked should be blocked"
+    else
+      awk -F'\t' 'FILENAME == ARGV[1] { row[$1] = 1; next }
+                  FILENAME == ARGV[2] { spared[$1] = 1; next }
+                  $8 == 1 && !($1 in row) && !($1 in spared) { print $1 }' \
+          "$tmp/policy-rids" "$tmp/excluded" "$tmp/undo-fold" \
+        | while IFS= read -r rid; do
+            [ -e "$STORAGE/$rid" ] || printf '%s\n' "$rid"
+          done > "$tmp/lost-blocks"
+    fi
+  fi
+  [ -z "$lost_unchecked" ] \
+    || echo "# WARN $lost_unchecked, so no lost block is looked for this run." >&2
+fi
+nlost=$(wc -l < "$tmp/lost-blocks")
+if [ "$nlost" -gt 0 ]; then
+  echo "# WARN $nlost repo(s) rad-prune pruned have no seeding policy left, so the node may" \
+       "fetch them again. A 'rad unseed' that ran late, or one run by hand, removes the block." \
+       "--apply blocks them again:" >&2
+  head -n "$top_evidence" "$tmp/lost-blocks" | sed 's/^/#   rad:/' >&2
+  [ "$nlost" -le "$top_evidence" ] \
+    || echo "#   ...and $((nlost - top_evidence)) more (PLAN_FULL=1 lists them)" >&2
+fi
+# Blocks them again, with a "# reblocked:" audit line each. A block that fails counts in
+# block_failed, so the run exits 1.
+reblock_lost() {
+  local rid reblocked=0
+  [ "$nlost" -gt 0 ] || return 0
+  open_audit
+  while IFS= read -r rid; do
+    # Fetched back during the scan, so the next run judges it. A block now would stand for
+    # good, since the undo lifts no block on a repo still in storage.
+    [ ! -e "$STORAGE/$rid" ] || continue
+    if "$RAD" block "rad:$rid" >/dev/null 2>&1; then
+      reblocked=$((reblocked + 1))
+      printf '# reblocked: rad:%s\n' "$rid" 2>/dev/null >> "$audit" \
+        || echo "# WARN blocked rad:$rid again but could not record it in $audit." >&2
+    else
+      echo "# WARN could not block rad:$rid again, so the node may fetch it." >&2
+      block_failed=$((block_failed + 1))
+    fi
+  done < "$tmp/lost-blocks"
+  [ "$reblocked" = 0 ] \
+    || echo "# blocked $reblocked repo(s) again whose block was lost" \
+            "(# reblocked: in the audit log)."
+}
 
 # Repos pushed to since the prune. node.db keeps each node's latest signed refs announcement
 # per repo, blocked ones included, for two weeks by default (gossip_max_age). The node checks
@@ -2594,7 +2701,7 @@ undo_revival() {
   local nodedb="$RAD_HOME/node/node.db" nid key
   awk -F'\t' -v reasons=" $UNDO_REVIVE_REASONS " '
       FILENAME == ARGV[1] { blocked[$1] = 1; next }
-      ($1 in blocked) && $7 == 0 && index(reasons, " " $2 " ") { print $1 "\t" $4 "\t" $6 }' \
+      ($1 in blocked) && $7 != 1 && index(reasons, " " $2 " ") { print $1 "\t" $4 "\t" $6 }' \
     "$tmp/undo-blocked" "$tmp/undo-fold" > "$tmp/undo-revive-cand"
   [ -s "$tmp/undo-revive-cand" ] || return 0
   # Dry run only: without sqlite3 this holds every run and would fill a weekly cron log.
@@ -2725,9 +2832,9 @@ if [ "$UNDO" = 1 ] && [ -s "$tmp/undo-blocked" ]; then
   while IFS= read -r r; do UNDO_PARDONED[$r]=1; done < "$tmp/undo-pardoned"
   while IFS= read -r r; do UNDO_LIFTONLY[$r]=1; done < "$tmp/undo-liftonly"
   while IFS= read -r r; do UNDO_KEPT[$r]=1; done < "$tmp/kept"
-  while IFS=$'\t' read -r rid reason size at ver dl nolift; do
+  while IFS=$'\t' read -r rid reason size at ver dl nolift _; do
     [ -n "${UNDO_BLOCKED[$rid]:-}" ] || continue    # lifted already, or the block never held
-    [ "$nolift" = 0 ] || continue                   # lifted once, or not this tool's block
+    [ "$nolift" != 1 ] || continue                  # lifted once, or not this tool's block
     [ ! -e "$STORAGE/$rid" ] || continue            # never left storage, so never pruned
     copy=deleted
     [ "$QUARANTINE" = 1 ] && [ -d "$quar/$rid" ] && copy=quarantined
@@ -2779,9 +2886,12 @@ if [ "$UNDO" = 1 ] && [ -s "$tmp/undo-blocked" ]; then
     [ "$copy" = quarantined ] && order=1
     [ "$pardoned" = 0 ] || order=0
     # The headroom test charges B and C lifts against what every other lift leaves, so they
-    # go last.
+    # go last. A push lift after a second B or C prune is charged too, or a big repo pushed to
+    # every few weeks would be fetched and pruned again for as long as the pressure lasts.
+    # DISK_AWARE=0 checks no free space, so there it is not charged.
     pass=1
     case "$why:$reason" in verdict-withdrawn:size-outlier|verdict-withdrawn:stale) pass=2 ;; esac
+    if [ "$nolift" = 2 ] && [ "$DISK_AWARE" = 1 ]; then pass=2; fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
            "$pass" "$order" "$rid" "$why" "$reason" "$size" "$at" "$ver" "$copy" \
            >> "$tmp/undo-cand"
@@ -2821,8 +2931,11 @@ undo_n=0; undo_bytes=0; undo_max_bytes=$(( UNDO_MAX_GB * 1073741824 ))
 # charged its size, and B and C lifts, read last, are held once the room is spent. A
 # quarantined repo is charged too, since free space already counts expired copies as freed;
 # one still in its window takes no new room, so charging it can hold a B or C lift back too
-# early, never too late.
-bc_room=$(awk -v a="$free_eff" -v r="$relax_free" 'BEGIN { printf "%.0f", a - r }')
+# early, never too late. The room ends at the free space B and C prune back to (the relaxed
+# threshold plus PRUNE_TARGET_MARGIN_GB), so the seed's growth crosses that margin before the
+# lifted repos are pruned again.
+bc_room=$(awk -v a="$free_eff" -v r="$relax_free" -v m="$PRUNE_TARGET_MARGIN_GB" \
+            'BEGIN { printf "%.0f", a - r - m * 1e9 }')
 # A repo an earlier run lifted takes room once the node fetches it, so it is charged until it
 # is in storage, for at most LIFT_FETCH_DAYS after the lift: one no peer offers by then is not
 # coming back, and charging it forever would hold every later B or C lift. The node fetches it
@@ -2966,7 +3079,8 @@ undo_apply() {
     printf '# unblocked: rad:%s why=%s reason=%s pruned_at=%s pruned_by_version=%s %s\n' \
            "$rid" "$why" "$reason" "$at" "$ver" "local_copy=$copy" 2>/dev/null >> "$audit" \
       || echo "# WARN lifted the block on rad:$rid but could not record it in $audit, so a" \
-              "block put back on it later could be lifted again." >&2
+              "block put back on it later could be lifted again, and the next --apply may block" \
+              "it again." >&2
     lifted=$((lifted + 1))
     if [ "$why" = kept ]; then
       if "$RAD" seed "rad:$rid" >/dev/null 2>&1; then
@@ -3329,7 +3443,7 @@ awk -F'\t' -v du="$tmp/du" \
 skip='JOBS|CACHE|PLAN_FULL|PLAN_COLLAPSE_ROWS|SERVICE|PROGRESS_SECS|BASH|HOME'
 # These act only on a built plan or its repos, and no cache-writing worker reads them, so
 # lowering a cap for one careful run must not cost a full uncached read.
-skip+='|MAX_PRUNE_COUNT|MAX_PRUNE_GB|MAX_SCAN_FAIL_PCT'
+skip+='|MAX_PRUNE_COUNT|MAX_PRUNE_GB|MAX_SCAN_FAIL_PCT|PRUNE_TARGET_MARGIN_GB'
 skip+='|RATCHET_FACTOR|RATCHET_RUNS|RATCHET_FLOOR'
 skip+='|UNDO|UNDO_MAX_COUNT|UNDO_MAX_GB|QUARANTINE|QUARANTINE_DAYS|NEAR_PCT'
 # Whether rule H's verdicts join the plan. No worker reads it.
@@ -5045,6 +5159,51 @@ blind=$(( vanished + nblind + nnoage ))
 
 # -------------------------------------------------------------------------------------- report
 sort -t$'\t' -k2,2nr "$tmp/plan" > "$tmp/plan.sorted"
+
+# ------------------------------------------------------------- rules B and C prune to a target
+# B and C prune for space alone, so they prune only what brings free space back above the
+# relaxed threshold plus PRUNE_TARGET_MARGIN_GB. Without a target, a run a few MB under the
+# threshold prunes every candidate, at near-relaxed thresholds.
+# Every repo in the plan counts toward the target, whichever rule, since its prune moves it out
+# of storage this run. B and C fill the rest biggest first, the order of plan.sorted, so the
+# target costs the fewest repos, and the last one can overshoot it by its own size. A rule the
+# ratchet holds back below frees less than counted here, and the next run, still under
+# pressure, makes it up. With DISK_AWARE=0 there is no threshold to aim at, so no cut.
+# Copies still inside their quarantine window count as freed too, since a purge frees them
+# within QUARANTINE_DAYS. Without them, a second --apply in the same week would prune again
+# for the space the first run's copies are about to give back.
+: > "$tmp/bc-waiting"
+if [ "$DISK_AWARE" = 1 ] && [ "$space_rules" = 1 ]; then
+  target_free=$(awk -v r="$relax_free" -v m="$PRUNE_TARGET_MARGIN_GB" \
+                  'BEGIN { printf "%.0f", r + m * 1e9 }')
+  quar_window=0
+  if [ "$QUARANTINE" = 1 ] && [ -d "$quar" ] \
+     && [ "$(stat -L -c %d "$quar")" = "$(stat -L -c %d "$STORAGE")" ]; then
+    quar_window=$(quar_in_window | xargs -r -d '\n' du -sb 2>/dev/null \
+                    | awk '{ s += $1 } END { printf "%.0f", s }') || true
+  fi
+  need=$(awk -v t="$target_free" -v a="$free_eff" -v q="${quar_window:-0}" \
+           'BEGIN { printf "%.0f", t - a - q }')
+  awk -F'\t' -v need="$need" -v waiting="$tmp/bc-waiting" '
+      function space_rule() { return $5 == "size-outlier" || $5 == "stale" }
+      FNR == NR { if (!space_rule()) freed += $2; next }
+      !space_rule()  { print; next }
+      freed < need   { print; freed += $2; next }
+                     { print > waiting }' \
+    "$tmp/plan.sorted" "$tmp/plan.sorted" > "$tmp/plan.target"
+  mv "$tmp/plan.target" "$tmp/plan.sorted"
+fi
+if [ -s "$tmp/bc-waiting" ]; then
+  nwaiting=$(wc -l < "$tmp/bc-waiting")
+  awk -F'\t' -v n="$nwaiting" -v t="$target_free" -v q="${quar_window:-0}" '{ s += $2 } END {
+      printf "# The size (B) and stale (C) rules stop at %.1f GB free, the relaxed threshold" \
+             " plus PRUNE_TARGET_MARGIN_GB. %d more repo(s), %.1f GB, wait for a later run.\n",
+             t / 1e9, n, s / 1e9
+      if (q > 0)
+        printf "#   %.1f GB of quarantine copies count as freed, since a purge deletes" \
+               " them within QUARANTINE_DAYS.\n", q / 1e9
+      }' "$tmp/bc-waiting"
+fi
 nplan=$(wc -l < "$tmp/plan.sorted")
 bytes=$(awk -F'\t' '{s+=$2} END{printf "%.0f", s}' "$tmp/plan.sorted")
 gib=$(awk -v b="$bytes" 'BEGIN{printf "%.2f", b/1073741824}')
@@ -5954,6 +6113,10 @@ if [ "$APPLY" = 0 ]; then
   exit 0
 fi
 
+# Before the prompt and the caps, since putting back this tool's own block needs neither, and a
+# run they stop would leave the block lost for another week.
+reblock_lost
+
 # --apply: the slow scan ran once. In a terminal, ask before deleting; non-interactively
 # (cron, a pipe) just apply. --yes skips the prompt.
 #
@@ -6062,7 +6225,7 @@ if [ "$FORCE" = 0 ] && [ "$CONFIRMED" = 0 ]; then
          "(MAX_PRUNE_COUNT=$MAX_PRUNE_COUNT, MAX_PRUNE_GB=$MAX_PRUNE_GB)." \
          "Nothing was pruned." >&2
     echo "# Review it, then re-run with --force (unattended), or confirm interactively." >&2
-    # A failed rule G block above exits non-zero here too, as 3 rather than 1.
+    # A failed rule G block or re-block above exits non-zero here too, as 3 rather than 1.
     exit 3
   fi
 fi

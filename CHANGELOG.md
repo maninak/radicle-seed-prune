@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Upgrading
+
+- **A `rad unseed` run by hand on a repo rad-prune pruned is undone by the next `--apply`, unless the node has fetched the repo back.** Follow it with `rad seed <rid>`.
+
+### Changed
+
+- **Under disk pressure, the size (B) and stale (C) rules prune only what brings free space back to the relaxed threshold plus `PRUNE_TARGET_MARGIN_GB` (10 GB), biggest repos first.** Copies still in the quarantine count as freed, so a second run in the same week does not prune again for the space the first run's copies give back. They used to prune every repo that qualified, however little space was needed. The rest of their candidates wait for a later run, and the output says how many ([details](./README.md#disk-pressure)).
+- **A repo the size (B) or stale (C) rule prunes again after a lift now comes back each time one of its delegates pushes**, once free space has room for it. Such a repo used to stay blocked for good after its one lift. Every other rule still lifts a block at most once ([details](./README.md#blocks-the-tool-lifts-on-its-own)).
+- **The undo lifts a block for a withdrawn size (B) or stale (C) verdict only while free space stays above the relaxed threshold plus `PRUNE_TARGET_MARGIN_GB`.** It used to stop at the threshold itself, so the seed's growth soon had those rules prune the lifted repos again.
+- **The output header shows pressure under 1% with one decimal place.** It used to show 0% while the size (B) and stale (C) rules were already pruning.
+
+### Fixed
+
+- **A block that a late `rad unseed` removed is put back.** On a stalled node, the `rad unseed` before a block can run after it and delete it, so a node that seeds by default fetched the pruned repo again. An `--apply` run now blocks again any repo rad-prune pruned that has no seeding policy left and has not been fetched back into storage, logs a `# reblocked:` line, and exits 1 if a block fails. A repo the node already fetched back is left to the rules.
+
 ## [0.8.0] - 2026-10-05
 
 ### Upgrading

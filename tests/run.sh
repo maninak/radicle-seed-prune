@@ -2481,6 +2481,38 @@ rc=$?
   && ok "a disk whose size cannot be read stops the run, quarantine untouched" \
   || no "an unreadable disk size read as full pressure (rc=$rc)"
 
+# --- rules B and C prune to a target --- The fake df shows a 10 MB disk with 1 MB free under a
+# 2 MB relaxed threshold, so 1 MB brings it back. Only B and C run, since every planned repo
+# counts toward the target. zbig2 (2.2 MB) alone covers it with no margin, so the stale
+# ztwoyr3 waits. A 1 GB margin needs both. A junk-name repo grown to 1.5 MB covers it alone.
+build_fixture; assert_isolated
+fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "fake 10240 9240 1000 90% /"' > "$fakedf/df"
+chmod +x "$fakedf/df"
+small="DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0"
+small="$small PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB=1 ABS_SIZE_FLOOR_MB_AGG=1"
+small="$small RULES=BC"
+tight=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_GB=0 "$SCRIPT" 2>&1)
+wide=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_GB=1 "$SCRIPT" 2>&1)
+{ grep -qE "^zbig2 .* size-outlier " <<<"$tight" && ! has "$tight" "ztwoyr3" \
+  && grep -q '^# The size (B) and stale (C) rules stop at .* wait for a later run' <<<"$tight" \
+  && grep -qE "^ztwoyr3 .* stale " <<<"$wide" && grep -qE "^zbig2 " <<<"$wide"; } \
+  && ok "rules B and C prune biggest first and stop once free space reaches the target" \
+  || no "rules B and C pruned past the free-space target, or short of it"
+head -c 1500000 /dev/urandom > "$STORAGE/zjunk1/objects/pack/filler"
+covered=$(env PATH="$fakedf:$PATH" $small RULES=ABC PRUNE_TARGET_MARGIN_GB=0 "$SCRIPT" 2>&1)
+{ grep -qE "^zjunk1 .* junk-name " <<<"$covered" && ! has "$covered" "zbig2"; } \
+  && ok "what other rules prune counts toward the target first" \
+  || no "rules B and C pruned for space other rules' prunes already freed"
+rm "$STORAGE/zjunk1/objects/pack/filler"
+mkdir -p "$RSP_HOME/prune-audit/quarantine/zrecentq"
+head -c 1500000 /dev/urandom > "$RSP_HOME/prune-audit/quarantine/zrecentq/pack"
+pending=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_GB=0 "$SCRIPT" 2>&1)
+{ ! has "$pending" "zbig2" && grep -q 'GB of quarantine copies count as freed' <<<"$pending"; } \
+  && ok "a copy still in the quarantine counts toward the target, so a second run prunes no more for it" \
+  || no "rules B and C pruned again for space the quarantine is about to free"
+
 # A caught-up seed has an empty plan every week, so the purge runs then too, or quarantined
 # disk never comes back.
 build_fixture; assert_isolated
@@ -3645,7 +3677,7 @@ done
 # old block is lifted only on a disk with room, where the rule waits.
 roomy=$(undo_state zundoquiet)
 DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
-  ABS_SIZE_FLOOR_MB=1 run >/dev/null
+  PRUNE_TARGET_MARGIN_GB=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
 calm="$(undo_state zundoquiet) $(undo_state zundohuge) $(undo_state zundoheavy)"
 DISK_AWARE=1 PRESSURE_RELAX_PCT=100 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
   ABS_SIZE_FLOOR_MB=1 run >/dev/null
@@ -3655,15 +3687,21 @@ tight=$(undo_state zundoquiet)
   || no "an old B or C block was lifted while the rules prune (DISK_AWARE=0: '$roomy'," \
         "pressure: '$tight') or kept on a disk with room ('$calm')"
 # Lifted repos must not use that room up, or the rules prune them again under pressure. The
-# relaxed threshold is set 1 to 2 GB under free space, which the 2 GB repo would cross.
+# relaxed threshold, or the margin above it that B and C prune back to, is set 1 to 2 GB under
+# free space, which the 2 GB repo would cross.
 # Rounded down: df rounds its own block counts up, which would leave under 1 GB of room.
 avail_gb=$(df -P -B1 "$STORAGE" | awk 'NR == 2 { print int($4 / 1e9) }')
 if [ "$avail_gb" -ge 3 ]; then
   DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=$(( avail_gb - 1 )) PRESSURE_CRIT_PCT=0 \
-    PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
+    PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_GB=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
   { [ "$(undo_state zundoheavy)" = unblock-later ] && [ "$(undo_state zundoquiet)" = unblock ]; } \
     && ok "a B or C lift that would bring the disk under pressure waits for a later run" \
     || no "a B or C lift used up the room that keeps those rules waiting"
+  DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
+    PRUNE_TARGET_MARGIN_GB=$(( avail_gb - 1 )) ABS_SIZE_FLOOR_MB=1 run >/dev/null
+  { [ "$(undo_state zundoheavy)" = unblock-later ] && [ "$(undo_state zundoquiet)" = unblock ]; } \
+    && ok "a B or C lift waits rather than use the margin B and C prune back to" \
+    || no "a B or C lift used up the margin above the relaxed threshold"
 else
   skip "the B or C lift headroom (under 3 GB free here)"
 fi
@@ -3701,10 +3739,13 @@ else
 fi
 
 # Applying lifts exactly those blocks, without seeding, and only once per repo: a block an
-# operator puts back by hand after the lift stays.
+# operator puts back by hand after the lift stays. zundogone's lost block, put back by the
+# prompted run above when it ran, lifts like zundotiny's.
+want="rad:$PARDONED rad:zundofarm rad:zundotiny "
+command -v script >/dev/null 2>&1 && want="rad:$PARDONED rad:zundofarm rad:zundogone rad:zundotiny "
 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
 lifted=$(grep -E 'zundo|z3przu' "$RSP_HOME/.stub_unseed" | sort | tr '\n' ' ')
-{ [ "$lifted" = "rad:$PARDONED rad:zundofarm rad:zundotiny " ] \
+{ [ "$lifted" = "$want" ] \
   && ! grep -qE 'zundo|z3przu' "$RSP_HOME/.stub_seed" 2>/dev/null \
   && grep -q '^# unblocked: rad:zundotiny ' "$AUDIT_DIR"/prune-20[1-9]*.log; } \
   && ok "--apply lifts the blocks the dry run named, seeds none, and logs each lift" \
@@ -3719,6 +3760,45 @@ DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/de
 ! grep -q 'zundotiny' "$RSP_HOME/.stub_unseed" \
   && ok "a repo whose block was lifted once is not lifted again" \
   || no "a block lifted once was lifted a second time"
+
+# A late `rad unseed` can delete the block a prune just made. --apply blocks such a repo again
+# (zmissbk), and leaves one a person seeded again (zreseeded), one the undo lifted (zfreedbk),
+# one in keep.txt (zkeptbk), and every repo in a dry run. A block that fails exits 1. A
+# lifted repo pruned again (zagainbk) holds this tool's block again.
+build_fixture; assert_isolated
+undo_log 20000101T000000Z '2026-01-01T00:00:00Z  version=0.8.0  pressure=0%' <<EOF
+$(undo_row zmissbk 2000 junk-name)
+$(undo_row zreseeded 2000 junk-name)
+$(undo_row zfreedbk 2000 junk-name)
+$(undo_row zkeptbk 2000 junk-name)
+$(undo_row zagainbk 2000 junk-name)
+# unblocked: rad:zfreedbk why=known-mistake reason=junk-name
+# unblocked: rad:zagainbk why=known-mistake reason=junk-name
+EOF
+echo "seed rad:zreseeded" >> "$RSP_HOME/.stub_policy"
+echo zkeptbk > "$RSP_HOME/keep.txt"
+export KEEP_FILE="$RSP_HOME/keep.txt"
+dry=$(DISK_AWARE=0 RULES=H "$SCRIPT" 2>&1)
+RSP_BLOCK_FAIL=1 DISK_AWARE=0 RULES=H "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null >/dev/null 2>&1
+failrc=$?
+DISK_AWARE=0 RULES=H "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null >/dev/null 2>&1
+first=$(grep -E '^block rad:z(miss|reseeded|freed|kept|again)' "$RSP_HOME/.stub_policy" | tr '\n' ' ')
+# Again with a plan the runaway caps stop, which still blocks again.
+undo_log 20000102T000000Z '2026-01-02T00:00:00Z  version=0.8.0  pressure=0%' <<EOF
+$(undo_row zmissbk2 2000 junk-name)
+$(undo_row zagainbk 2000 junk-name)
+EOF
+DISK_AWARE=0 RULES=A MAX_PRUNE_COUNT=0 "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null >/dev/null 2>&1
+caprc=$?
+blocked=$(grep -E '^block rad:z(miss|reseeded|freed|kept|again)' "$RSP_HOME/.stub_policy" | sort | tr '\n' ' ')
+unset KEEP_FILE; rm -f "$RSP_HOME/keep.txt"
+{ grep -q '^#   rad:zmissbk$' <<<"$dry" && [ "$failrc" = 1 ] && [ "$caprc" = 3 ] \
+  && ! grep -q 'rad:zreseeded$\|rad:zfreedbk$\|rad:zkeptbk$' <<<"$dry" \
+  && [ "$first" = "block rad:zmissbk " ] \
+  && [ "$blocked" = "block rad:zagainbk block rad:zmissbk block rad:zmissbk2 " ] \
+  && grep -q '^# reblocked: rad:zmissbk$' "$AUDIT_DIR"/prune-20[1-9]*.log; } \
+  && ok "--apply blocks again a pruned repo whose block a late unseed removed, and only that" \
+  || no "a lost block stayed lost, or a seeded or lifted repo was blocked: $blocked"
 
 # A log from before delegates were recorded leaves the quarantined copy to name them, and a
 # delegate deny.txt names keeps the block.
@@ -3802,6 +3882,8 @@ DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/de
 # an announcement from before the prune, a non-delegate pushing its own refs (zrvstranger), and
 # a verdict a push says nothing about. A block from a version that recorded no delegates lifts
 # on any node's own announcement after it, and not on a relay of another's refs (zrvhearsay).
+# A repo lifted once comes back on a push again only when rule C pruned it again (zrvagain),
+# not a content rule (zrvjagain).
 build_fixture; assert_isolated
 if command -v sqlite3 >/dev/null 2>&1; then
   K1=$(printf '1%.0s' {1..64}); N1=z6Mkfbt52NAcPcYKV36L6eWTnyfxyGrGrxvJBxF5pjjCctGQ
@@ -3820,12 +3902,19 @@ $(undo_row zrvspam 2000 spam-batch)
 # delegates: rad:zrvspam $N1:$OLD
 $(undo_row zrvstranger 2000 stale)
 # delegates: rad:zrvstranger $N1:$OLD
+$(undo_row zrvagain 2000 stale)
+# delegates: rad:zrvagain $N1:$OLD
+$(undo_row zrvjagain 2000 junk-name)
+# delegates: rad:zrvjagain $N1:$OLD
 EOF
   undo_log 20000101T000000Z '2025-12-01T00:00:00Z  pressure=0%' <<EOF
+# unblocked: rad:zrvagain why=verdict-withdrawn reason=stale
+# unblocked: rad:zrvjagain why=known-mistake reason=junk-name
 $(undo_row zrvaged 2000 junk-name)
 $(undo_row zrvhearsay 2000 junk-name)
 EOF
-  undo_block zrvnew zrvproxy zrvsame zrvprior zrvspam zrvaged zrvhearsay zrvstranger
+  undo_block zrvnew zrvproxy zrvsame zrvprior zrvspam zrvaged zrvhearsay zrvstranger \
+             zrvagain zrvjagain
   after=1769904000000; earlier=1765756800000          # 2026-02-01 and 2025-12-15
   # One refs announcement: $1 the announcing node, $2 the repo, $3 the key of its one remote,
   # $4 that remote's signed refs, $5 when, in ms.
@@ -3843,13 +3932,27 @@ EOF
     ann "$N1" zrvspam "$K1" "$NEW" "$after"
     ann "$N2" zrvaged "$K2" "$NEW" "$earlier"
     ann "$N2" zrvhearsay "$K1" "$NEW" "$earlier"
-    ann "$N2" zrvstranger "$K2" "$NEW" "$after"; } | sqlite3 "$RSP_HOME/node/node.db"
+    ann "$N2" zrvstranger "$K2" "$NEW" "$after"
+    ann "$N1" zrvagain "$K1" "$NEW" "$after"
+    ann "$N1" zrvjagain "$K1" "$NEW" "$after"; } | sqlite3 "$RSP_HOME/node/node.db"
   DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
   revived=$(awk -F'\t' '$3 == "active-since-prune" { print $1 }' "$AUDIT_DIR/last-run/unprune-plan.tsv" \
               | sort | tr '\n' ' ')
-  [ "$revived" = "zrvaged zrvnew " ] \
+  [ "$revived" = "zrvagain zrvaged zrvnew " ] \
     && ok "only a delegate's own new refs after the prune revive a repo pruned as left alone" \
     || no "revival trusted the wrong announcements: $revived"
+  # Under pressure, a push lift after a second B or C prune waits for room, a first does not.
+  calm=$(undo_state zrvagain)
+  fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
+  printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+    'echo "fake 10240 9240 1000 90% /"' > "$fakedf/df"
+  chmod +x "$fakedf/df"
+  env PATH="$fakedf:$PATH" DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 \
+    PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB=1 RULES=A "$SCRIPT" >/dev/null 2>&1
+  { [ "$calm" = unblock ] && [ "$(undo_state zrvagain)" = unblock-later ] \
+    && [ "$(undo_state zrvnew)" = unblock ]; } \
+    && ok "a push lift after a second size or stale prune waits for room under pressure" \
+    || no "a repo pruned twice for space came back under pressure: $(undo_state zrvagain)"
   printf 'did:key:%s\n' "$N2" > "$AUDIT_DIR/deny.txt"
   DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
   { [ -z "$(undo_state zrvaged)" ] && [ "$(undo_state zrvnew)" = unblock ]; } \
@@ -3963,7 +4066,7 @@ EOF
   room(){
     local gb; gb=$(df -P -B1000000000 "$STORAGE" | awk 'NR == 2 { print $4 }')
     DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=$(( gb - 3 )) \
-      PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 RULES=H "$@"
+      PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_GB=0 RULES=H "$@"
   }
   room run >/dev/null
   { [ "$(undo_state zroomfarm4)" = unblock ] && [ "$(undo_state zroomquiet)" = unblock-later ]; } \
