@@ -4105,8 +4105,8 @@ coloured=$(FORCE_COLOR=1 CACHE=0 DISK_AWARE=0 run)
 plain_again=$(CACHE=0 DISK_AWARE=0 run)
 [ -z "${RSP_DUMP_COLOUR:-}" ] || { printf "%s\n" "$coloured" > "$RSP_DUMP_COLOUR"; printf "%s\n" "$plain" > "$RSP_DUMP_COLOUR.plain"; }
 esc=$'\033'
-# The title's clock and the phases' timings differ between two runs.
-untimed() { grep -v -e '^# rad-prune ' -e '^# \[' ; }
+# The title's clock, the phases' timings and the host disk's free space differ between two runs.
+untimed() { grep -v -e '^# rad-prune ' -e '^# \[' -e '^# disk ' ; }
 stripped=$(sed "s/$esc\[[0-9;]*m//g" <<<"$coloured")
 { ! grep -q "$esc" <<<"$plain" \
   && grep -q "^${esc}\[2m#${esc}\[0m ${esc}\[1mrad-prune [^ ]*${esc}\[0m  ${esc}\[1m${esc}\[32mDRY RUN" \
