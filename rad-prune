@@ -549,9 +549,10 @@ PRESSURE_RELAX_PCT="${PRESSURE_RELAX_PCT:-20}"   # >= max(pct,gb) free  -> press
 PRESSURE_RELAX_GB="${PRESSURE_RELAX_GB:-20}"
 PRESSURE_CRIT_PCT="${PRESSURE_CRIT_PCT:-10}"     # <= min(pct,gb) free -> pressure 1 (max)
 PRESSURE_CRIT_GB="${PRESSURE_CRIT_GB:-2}"
-# GB above the relaxed free-space threshold that rules B and C prune back to, then stop. Larger
-# means rarer, bigger prunes. 0 stops them just past the threshold.
-PRUNE_TARGET_MARGIN_GB="${PRUNE_TARGET_MARGIN_GB:-10}"
+# Percent of the disk's size above the relaxed free-space threshold that rules B and C prune
+# back to, then stop. A percent scales with the disk, as PRESSURE_RELAX_PCT does. Larger means
+# rarer, bigger prunes. 0 stops them just past the threshold.
+PRUNE_TARGET_MARGIN_PCT="${PRUNE_TARGET_MARGIN_PCT:-5}"
 # GB of free space that may vanish since the last run history.log records, beyond what storage
 # and the quarantine grew by, before a warning that something else is filling the disk.
 # Pressure reads one sample of free space, so a cache filling the disk for a few hours steers a
@@ -1053,7 +1054,7 @@ fi
 # ------------------------------------------------------------------------------------- colour
 # On a terminal, each colour has one meaning:
 #   red     deleted or blocked: the REASON column, an APPLY run, ABORT
-#   yellow  read this first: WARN, a NEAR value, a rule waiting on disk pressure
+#   yellow  read this first: WARN, a NEAR value, rules B and C idle without disk pressure
 #   cyan    a line to copy: keep and deny lines, rad block, the restore command
 #   green   safe or undoing: a DRY RUN, blocks being lifted, a repo that is ok
 #   dim     background: the # margin, labels, repo ids, progress, rules that are off
@@ -1082,7 +1083,7 @@ re_title='^# (rad-prune [^ ]+)  (DRY RUN|APPLY)  (.*)$'
 re_label='^(# (home|disk|rules|deny|log|spared|undo|spam|sizes|kept|copies|tip) +)(.*)$'
 re_more='^(#  +)(.*)$'
 re_flag='^(#[ ]+)(WARN|HELD BACK|ABORT[^ ]*|ERROR:|DRY RUN|DONE|PLAN|REVIEW)( .*)?$'
-re_rule='^(# rules  |#        )([A-H] .*)(waiting: .*)$'
+re_rule='^(# rules  |#        )([A-H] .*)(idle: .*)$'
 re_copy='^(#  +)(rad:z[^ ]+  # .*|did:key:.*|rad block .*|rad:z[^ ]+)$'
 re_row='^(z[0-9A-Za-z]+)( +[^ ]+ +[^ ]+ +[^ ]+ )([a-z-]+)( +)([^ ]+)(.*)$'
 re_fold='^(\([0-9]+ repos\))( +[^ ]+ +)([a-z-]+)( +)([0-9]+ near)(.*)$'
@@ -1406,7 +1407,7 @@ for knob in ABS_SIZE_FLOOR_MB REL_PCTL OUTLIER_STALE_DAYS JUNK_STALE_DAYS STALE_
             PARASITE_MIN_REPOS PARASITE_MIN_BYTES PARASITE_TEXT_MAX_BYTES \
             MAX_PRUNE_COUNT MAX_PRUNE_GB RATCHET_FACTOR RATCHET_RUNS RATCHET_FLOOR \
             MAX_SCAN_FAIL_PCT PRESSURE_RELAX_PCT PRESSURE_RELAX_GB PRESSURE_CRIT_PCT \
-            PRESSURE_CRIT_GB PRUNE_TARGET_MARGIN_GB ABS_SIZE_FLOOR_MB_AGG REL_PCTL_AGG \
+            PRESSURE_CRIT_GB PRUNE_TARGET_MARGIN_PCT ABS_SIZE_FLOOR_MB_AGG REL_PCTL_AGG \
             OUTLIER_STALE_DAYS_AGG JUNK_STALE_DAYS_AGG SPAM_STALE_DAYS_AGG STALE_YEARS_DAYS_AGG \
             MIN_OTHER_SEEDS_AGG \
             QUARANTINE_DAYS UNDO_MAX_COUNT UNDO_MAX_GB PLAN_COLLAPSE_ROWS NEAR_PCT JOBS; do
@@ -1990,7 +1991,7 @@ else
 fi
 header_line disk "${free_gb} GB free (${free_pct}%)${due_note}   $pressure"
 
-# One rule per line. The status has its own column, so an off or waiting rule stands out.
+# One rule per line. The status has its own column, so a rule that is off or idle stands out.
 rule_line() {
   local label=$1 letter=$2 name=$3 settings=$4 status=${5:-}
   rule_on "$letter" || status="off: not in RULES"
@@ -2000,15 +2001,15 @@ rule_line() {
     printf '# %-6s %s %-13s %s\n' "$label" "$letter" "$name" "$settings"
   fi
 }
-waiting=""
-[ "$space_rules" = 1 ] || waiting="waiting: no disk pressure"
+space_status=""
+[ "$space_rules" = 1 ] || space_status="idle: no disk pressure"
 rule_a=">${eff_junk_days}d  seeds>=${JUNK_MIN_SEEDS}"
 rule_a="$rule_a  spares imports: history starts >${IMPORT_SPARE_DAYS}d before rad init"
 rule_a="$rule_a  random-id names: seeds>=${JUNK_ID_MIN_SEEDS}"
 rule_line rules A junk-name "$rule_a"
 rule_b=">${eff_abs_mb}MiB & >=P${eff_pctl}  >${eff_outlier_days}d  seeds>=${eff_seeds}"
-rule_line "" B size "$rule_b" "$waiting"
-rule_line "" C stale ">${eff_stale_days}d  seeds>=${eff_seeds}" "$waiting"
+rule_line "" B size "$rule_b" "$space_status"
+rule_line "" C stale ">${eff_stale_days}d  seeds>=${eff_seeds}" "$space_status"
 rule_d="batch>=${SPAM_MIN_BATCH}  same desc>=${SPAM_DESC_AGREE_PCT}%  >${eff_spam_days}d"
 rule_d="$rule_d  seeds>=${SPAM_MIN_SEEDS}"
 rule_line "" D spam-batch "$rule_d"
@@ -2932,10 +2933,10 @@ undo_n=0; undo_bytes=0; undo_max_bytes=$(( UNDO_MAX_GB * 1073741824 ))
 # quarantined repo is charged too, since free space already counts expired copies as freed;
 # one still in its window takes no new room, so charging it can hold a B or C lift back too
 # early, never too late. The room ends at the free space B and C prune back to (the relaxed
-# threshold plus PRUNE_TARGET_MARGIN_GB), so the seed's growth crosses that margin before the
+# threshold plus PRUNE_TARGET_MARGIN_PCT), so the seed's growth crosses that margin before the
 # lifted repos are pruned again.
-bc_room=$(awk -v a="$free_eff" -v r="$relax_free" -v m="$PRUNE_TARGET_MARGIN_GB" \
-            'BEGIN { printf "%.0f", a - r - m * 1e9 }')
+bc_room=$(awk -v a="$free_eff" -v r="$relax_free" -v t="$disk_total" \
+              -v m="$PRUNE_TARGET_MARGIN_PCT" 'BEGIN { printf "%.0f", a - r - t * m / 100 }')
 # A repo an earlier run lifted takes room once the node fetches it, so it is charged until it
 # is in storage, for at most LIFT_FETCH_DAYS after the lift: one no peer offers by then is not
 # coming back, and charging it forever would hold every later B or C lift. The node fetches it
@@ -3443,7 +3444,7 @@ awk -F'\t' -v du="$tmp/du" \
 skip='JOBS|CACHE|PLAN_FULL|PLAN_COLLAPSE_ROWS|SERVICE|PROGRESS_SECS|BASH|HOME'
 # These act only on a built plan or its repos, and no cache-writing worker reads them, so
 # lowering a cap for one careful run must not cost a full uncached read.
-skip+='|MAX_PRUNE_COUNT|MAX_PRUNE_GB|MAX_SCAN_FAIL_PCT|PRUNE_TARGET_MARGIN_GB'
+skip+='|MAX_PRUNE_COUNT|MAX_PRUNE_GB|MAX_SCAN_FAIL_PCT|PRUNE_TARGET_MARGIN_PCT'
 skip+='|RATCHET_FACTOR|RATCHET_RUNS|RATCHET_FLOOR'
 skip+='|UNDO|UNDO_MAX_COUNT|UNDO_MAX_GB|QUARANTINE|QUARANTINE_DAYS|NEAR_PCT'
 # Whether rule H's verdicts join the plan. No worker reads it.
@@ -5162,7 +5163,7 @@ sort -t$'\t' -k2,2nr "$tmp/plan" > "$tmp/plan.sorted"
 
 # ------------------------------------------------------------- rules B and C prune to a target
 # B and C prune for space alone, so they prune only what brings free space back above the
-# relaxed threshold plus PRUNE_TARGET_MARGIN_GB. Without a target, a run a few MB under the
+# relaxed threshold plus PRUNE_TARGET_MARGIN_PCT. Without a target, a run a few MB under the
 # threshold prunes every candidate, at near-relaxed thresholds.
 # Every repo in the plan counts toward the target, whichever rule, since its prune moves it out
 # of storage this run. B and C fill the rest biggest first, the order of plan.sorted, so the
@@ -5174,8 +5175,8 @@ sort -t$'\t' -k2,2nr "$tmp/plan" > "$tmp/plan.sorted"
 # for the space the first run's copies are about to give back.
 : > "$tmp/bc-waiting"
 if [ "$DISK_AWARE" = 1 ] && [ "$space_rules" = 1 ]; then
-  target_free=$(awk -v r="$relax_free" -v m="$PRUNE_TARGET_MARGIN_GB" \
-                  'BEGIN { printf "%.0f", r + m * 1e9 }')
+  target_free=$(awk -v r="$relax_free" -v t="$disk_total" -v m="$PRUNE_TARGET_MARGIN_PCT" \
+                  'BEGIN { printf "%.0f", r + t * m / 100 }')
   quar_window=0
   if [ "$QUARANTINE" = 1 ] && [ -d "$quar" ] \
      && [ "$(stat -L -c %d "$quar")" = "$(stat -L -c %d "$STORAGE")" ]; then
@@ -5197,7 +5198,7 @@ if [ -s "$tmp/bc-waiting" ]; then
   nwaiting=$(wc -l < "$tmp/bc-waiting")
   awk -F'\t' -v n="$nwaiting" -v t="$target_free" -v q="${quar_window:-0}" '{ s += $2 } END {
       printf "# The size (B) and stale (C) rules stop at %.1f GB free, the relaxed threshold" \
-             " plus PRUNE_TARGET_MARGIN_GB. %d more repo(s), %.1f GB, wait for a later run.\n",
+             " plus PRUNE_TARGET_MARGIN_PCT. %d more repo(s), %.1f GB, are left for a later run.\n",
              t / 1e9, n, s / 1e9
       if (q > 0)
         printf "#   %.1f GB of quarantine copies count as freed, since a purge deletes" \

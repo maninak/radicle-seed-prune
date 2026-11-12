@@ -21,12 +21,12 @@ Tuned against and running in production for seed.radicle.at seeding the whole pu
 ## Install
 
 ```sh
-src=$(mktemp -d)
-rad clone rad:zxvTkxzouwrYFwycnsctrMT3iM2E "$src"
-git -C "$src" fetch -q rad://zxvTkxzouwrYFwycnsctrMT3iM2E/z6MkvAFBkdph6yXSZDkkVqf9FfCcvkG29JD4KbwwnGphDRLV 'refs/tags/*:refs/tags/*'
-tag=$(git -C "$src" tag --sort=-v:refname | head -1) \
-  && git -C "$src" checkout -q "$tag" \
-  && sudo install -m 755 "$src/rad-prune" /usr/local/bin/rad-prune
+src=$(mktemp -d) &&
+rad clone rad:zxvTkxzouwrYFwycnsctrMT3iM2E "$src" &&
+git -C "$src" fetch -q rad://zxvTkxzouwrYFwycnsctrMT3iM2E/z6MkvAFBkdph6yXSZDkkVqf9FfCcvkG29JD4KbwwnGphDRLV 'refs/tags/*:refs/tags/*' &&
+tag=$(git -C "$src" tag --sort=-v:refname | head -1) &&
+git -C "$src" checkout -q "$tag" &&
+sudo install -m 755 "$src/rad-prune" /usr/local/bin/rad-prune
 ```
 
 Cloning ensures you're installing the unaltered script as signed by the repo's delegate, at the latest release the delegate tagged. Re-run these same lines later to install a newer version.
@@ -64,8 +64,6 @@ rad prune --version
 ```
 
 There is no `--dry-run` flag. Running with no flags is the dry run. `--apply` scans once, prints that same plan, asks `[y/N]` in a terminal, and just applies when there is nobody to ask (cron, a pipe). `--yes` answers every prompt a run asks, including the per-peer block prompt.
-
-`--block-peers` with nobody to ask (cron, a pipe) and no `--yes` blocks nobody and prints the `rad block` commands instead.
 
 Every setting is an environment variable, as with `rad` itself:
 
@@ -168,7 +166,7 @@ List only the pruned repo's own files, since a row counts against every repo who
 - **G, parasite-peer**: names peers who use repos they are not a delegate of as file hosting, and prunes nothing ([more](#rule-g-parasite-peers)).
 - **H, malware**: names identities and single repos that look like a malware operation, and by default prunes nothing ([more](#rule-h-malware-operations)).
 
-The size (B) and stale (C) rules prune only under [disk pressure](#disk-pressure), and the run's output header marks them `waiting` until then. Leaving a rule out of `RULES` does not spare the repos it would have matched, since another rule can still prune them. For example, the stale rule (C) can prune an old media dump while the media rule (F) is off.
+The size (B) and stale (C) rules prune only under [disk pressure](#disk-pressure), and the run's output header marks them `idle` until then. Leaving a rule out of `RULES` does not spare the repos it would have matched, since another rule can still prune them. For example, the stale rule (C) can prune an old media dump while the media rule (F) is off.
 
 A rule that prunes asks for **something about the repo**, and most also ask that it is old enough *and* that enough other nodes still hold it. Defaults shown.
 
@@ -214,7 +212,9 @@ The thresholds above are the **relaxed** values. As the disk fills, they tighten
 
 The run's output header prints the live pressure and the effective thresholds. Pressure is read once, at the start of a run, and counts the quarantine copies that run will purge as free.
 
-Under pressure, the size (B) and stale (C) rules stop once free space would be back at the relaxed threshold plus `PRUNE_TARGET_MARGIN_GB` (10 GB). On a 100 GB disk with 15 GB free, that is 30 GB, so they prune their biggest repos until 15 GB is freed, and the rest wait for a later run. Repos the other rules prune and copies already in the quarantine count toward those 15 GB.
+Under pressure, the size (B) and stale (C) rules stop once free space would be back at the relaxed threshold plus `PRUNE_TARGET_MARGIN_PCT` (5% of the disk). On a 100 GB disk with 15 GB free, that is 25 GB (the 20 GB threshold plus 5 GB), so they prune their biggest repos until 10 GB is freed, and the rest are left for a later run. Repos the other rules prune and copies already in the quarantine count toward those 10 GB.
+
+rad-prune does not keep a new node with a default seeding policy of `allow` from filling a small disk. It skips every repo written to in the last `FRESH_GUARD_DAYS` (2), which on a new node is every repo, and a weekly cron may not run before the disk fills. On a disk too small for the whole network, set the default seeding policy to `block` and seed the repos the node should hold with `rad seed <rid>`.
 
 ## Safety and recovery
 
@@ -225,7 +225,7 @@ Under pressure, the size (B) and stale (C) rules stop once free space would be b
 - **A rule that suddenly plans far more repos than usual is held back.** An unattended run holds back a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. Its repos stay in storage, the other rules go ahead, and the run exits 4. A dry run shows what would be held, and `--force` or a `y` at the prompt gets past it. The spam-batch (D) and media (F) rules usually prune nothing, so a sudden batch of more than 20 repos from one of them waits for `--force` or a `y`.
 - **Freshness guard** skips any repo whose storage directory was written within `FRESH_GUARD_DAYS` (2), which is what a fetch still arriving looks like.
 - **Blind scans abort.** When more than `MAX_SCAN_FAIL_PCT` (10%) of the repos in storage cannot be read, the run stops with exit 5 instead of printing a small plan.
-- **The tool lifts only blocks it made**, at most once per repo, except a repo pruned by the size (B) or stale (C) rule, which comes back on each push from its delegates ([more](#blocks-the-tool-lifts-on-its-own)).
+- **The tool lifts only blocks it made**, at most once per repo, except a repo pruned by the size (B) or stale (C) rule, which may come back on a push from its delegates ([more](#blocks-the-tool-lifts-on-its-own)).
 - **Audit log** records every prune, every block and every lifted block, with the evidence behind it.
 
 For each selected repo, in this order:
@@ -269,7 +269,7 @@ rad unseed <rid>
 rad seed  <rid>
 ```
 
-`rad seed` on its own leaves a blocked repo blocked, even though it prints a success line. `rad unseed` drops the block. Run both.
+`rad seed` on its own leaves a blocked repo blocked, even though it prints a success line. `rad unseed` drops the block.
 
 ```sh
 # every repo in a given run's plan, from that run's audit log
@@ -282,7 +282,7 @@ awk -F'\t' '!/^#/ && $1 !~ /^blocked-/ {print "rad:"$1}' \
 
 Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts a block rad-prune made when any of these holds:
 
-- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). For the size (B) and stale (C) rules, that holds only while they wait for disk pressure. A deleted repo bigger than the size limit that release set for the verdict stays blocked.
+- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). For the size (B) and stale (C) rules, that holds only while there is no disk pressure. A deleted repo bigger than the size limit that release set for the verdict stays blocked.
 - One of the repo's delegates announced new refs for it after it was pruned for inactivity (`junk-name`, `junk-id`, `size-outlier`, `stale`). If the audit log of the run that last pruned the repo recorded no delegates for it, any node announcing refs of its own counts. A node `deny.txt` names never counts. Needs `sqlite3`. This node forgets announcements after two weeks by default, so a run more than two weeks after the one before can miss some.
 - The verdict that pruned the repo is a known mistake (`UNDO_PARDON` or `UNDO_LIFT` in the script).
 - The repo is still in the quarantine and is in `keep.txt`. rad-prune also seeds it again, and this lift does not count against `UNDO_MAX_COUNT` or `UNDO_MAX_GB`.
@@ -290,7 +290,7 @@ Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts
 
 A repo still in the quarantine goes back into storage, and a later run judges it. A deleted one is judged once this node fetches it again. Under a default seeding policy of `allow`, the node seeds both and fetches a deleted one by itself.
 
-A run lifts a block at most once per repo, and never one the audit log records as blocked before the prune. The exception is a repo the size (B) or stale (C) rule pruned again after a lift, with its delegates recorded. A push from one of those delegates lifts it again, each time. Those rules prune a repo for being idle, which such a push disproves. With `DISK_AWARE=1`, such a lift waits until free space would stay above the relaxed threshold plus `PRUNE_TARGET_MARGIN_GB`. Unless the repo is in the quarantine and in `keep.txt`, it also never lifts the block on a repo:
+A run lifts a block at most once per repo, and never one the audit log records as blocked before the prune. The exception is a repo the size (B) or stale (C) rule pruned again after a lift, with its delegates recorded. A push from one of those delegates lifts it again, each time. Those rules prune a repo for being idle, which such a push disproves. With `DISK_AWARE=1`, such a lift waits until free space would stay above the relaxed threshold plus `PRUNE_TARGET_MARGIN_PCT`. Unless the repo is in the quarantine and in `keep.txt`, it also never lifts the block on a repo:
 
 - that the deny list pruned, or that `deny.txt` names by its id;
 - one of whose delegates `deny.txt` names, when the audit log or the quarantined copy names the delegates;
@@ -397,7 +397,7 @@ Every setting is an environment variable. Defaults shown.
 | `DISK_AWARE`                               | `1`         | `0` turns off [disk pressure](#disk-pressure) and every check of free space: thresholds keep their relaxed values as the disk fills, and the size (B) and stale (C) rules prune at any free space |
 | `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above this much free: no pressure          |
 | `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At/below `min()` of these: full pressure         |
-| `PRUNE_TARGET_MARGIN_GB`                   | `10`        | How far above the relaxed threshold, in GB, the size (B) and stale (C) rules free space under pressure before they stop |
+| `PRUNE_TARGET_MARGIN_PCT`                  | `5`         | How far above the relaxed threshold, in percent of the disk, the size (B) and stale (C) rules free space under pressure before they stop |
 | `*_AGG`, e.g. `STALE_YEARS_DAYS_AGG`       | per knob    | Full-pressure endpoint for each knob that scales (defaults in the script, next to the knob) |
 
 ```sh

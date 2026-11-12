@@ -1278,7 +1278,7 @@ tight=$(DISK_AWARE=1 PRESSURE_RELAX_PCT=100 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PC
           PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB_AGG=1 REL_PCTL_AGG=95 OUTLIER_STALE_DAYS_AGG=90 \
           run)
 { ! has "$calm" "zbig2" && ! has "$calm" "ztwoyr3" && has "$calm" "zjunk1" \
-  && grep -q 'B size .*waiting: no disk pressure$' <<<"$calm" \
+  && grep -q 'B size .*idle: no disk pressure$' <<<"$calm" \
   && grep -qE "^zbig2 .* size-outlier " <<<"$tight" \
   && grep -qE "^ztwoyr3 .* stale " <<<"$tight"; } \
   && ok "rules B and C wait for disk pressure, and act once there is some" \
@@ -2469,8 +2469,8 @@ squeezed=$(env PATH="$fakedf:$PATH" $small "$SCRIPT" 2>&1)
 mkdir -p "$Q/zdueq1"; head -c 3000000 /dev/zero > "$Q/zdueq1/pack"
 touch -d "10 days ago" "$Q/zdueq1"
 relieved=$(env PATH="$fakedf:$PATH" $small "$SCRIPT" 2>&1)
-{ ! grep -q 'B size .*waiting' <<<"$squeezed" \
-  && grep -q 'B size .*waiting: no disk pressure$' <<<"$relieved" \
+{ ! grep -q 'B size .*idle: no disk pressure' <<<"$squeezed" \
+  && grep -q 'B size .*idle: no disk pressure$' <<<"$relieved" \
   && grep -q '^# disk   .*GB due out of quarantine' <<<"$relieved"; } \
   && ok "pressure counts the quarantine a run is about to purge as free" \
   || no "a copy due out of the quarantine left the disk under pressure"
@@ -2484,7 +2484,7 @@ rc=$?
 # --- rules B and C prune to a target --- The fake df shows a 10 MB disk with 1 MB free under a
 # 2 MB relaxed threshold, so 1 MB brings it back. Only B and C run, since every planned repo
 # counts toward the target. zbig2 (2.2 MB) alone covers it with no margin, so the stale
-# ztwoyr3 waits. A 1 GB margin needs both. A junk-name repo grown to 1.5 MB covers it alone.
+# ztwoyr3 is left for later, and so it is with the default 5% margin. A 50% margin needs both. A junk-name repo grown to 1.5 MB covers it alone.
 build_fixture; assert_isolated
 fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
 printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
@@ -2493,22 +2493,24 @@ chmod +x "$fakedf/df"
 small="DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0"
 small="$small PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB=1 ABS_SIZE_FLOOR_MB_AGG=1"
 small="$small RULES=BC"
-tight=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_GB=0 "$SCRIPT" 2>&1)
-wide=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_GB=1 "$SCRIPT" 2>&1)
+tight=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_PCT=0 "$SCRIPT" 2>&1)
+usual=$(env PATH="$fakedf:$PATH" $small "$SCRIPT" 2>&1)
+wide=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_PCT=50 "$SCRIPT" 2>&1)
 { grep -qE "^zbig2 .* size-outlier " <<<"$tight" && ! has "$tight" "ztwoyr3" \
-  && grep -q '^# The size (B) and stale (C) rules stop at .* wait for a later run' <<<"$tight" \
+  && grep -q '^# The size (B) and stale (C) rules stop at .* are left for a later run' <<<"$tight" \
+  && grep -qE "^zbig2 .* size-outlier " <<<"$usual" && ! has "$usual" "ztwoyr3" \
   && grep -qE "^ztwoyr3 .* stale " <<<"$wide" && grep -qE "^zbig2 " <<<"$wide"; } \
   && ok "rules B and C prune biggest first and stop once free space reaches the target" \
   || no "rules B and C pruned past the free-space target, or short of it"
 head -c 1500000 /dev/urandom > "$STORAGE/zjunk1/objects/pack/filler"
-covered=$(env PATH="$fakedf:$PATH" $small RULES=ABC PRUNE_TARGET_MARGIN_GB=0 "$SCRIPT" 2>&1)
+covered=$(env PATH="$fakedf:$PATH" $small RULES=ABC PRUNE_TARGET_MARGIN_PCT=0 "$SCRIPT" 2>&1)
 { grep -qE "^zjunk1 .* junk-name " <<<"$covered" && ! has "$covered" "zbig2"; } \
   && ok "what other rules prune counts toward the target first" \
   || no "rules B and C pruned for space other rules' prunes already freed"
 rm "$STORAGE/zjunk1/objects/pack/filler"
 mkdir -p "$RSP_HOME/prune-audit/quarantine/zrecentq"
 head -c 1500000 /dev/urandom > "$RSP_HOME/prune-audit/quarantine/zrecentq/pack"
-pending=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_GB=0 "$SCRIPT" 2>&1)
+pending=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_PCT=0 "$SCRIPT" 2>&1)
 { ! has "$pending" "zbig2" && grep -q 'GB of quarantine copies count as freed' <<<"$pending"; } \
   && ok "a copy still in the quarantine counts toward the target, so a second run prunes no more for it" \
   || no "rules B and C pruned again for space the quarantine is about to free"
@@ -3677,7 +3679,7 @@ done
 # old block is lifted only on a disk with room, where the rule waits.
 roomy=$(undo_state zundoquiet)
 DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
-  PRUNE_TARGET_MARGIN_GB=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
+  PRUNE_TARGET_MARGIN_PCT=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
 calm="$(undo_state zundoquiet) $(undo_state zundohuge) $(undo_state zundoheavy)"
 DISK_AWARE=1 PRESSURE_RELAX_PCT=100 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
   ABS_SIZE_FLOOR_MB=1 run >/dev/null
@@ -3693,15 +3695,24 @@ tight=$(undo_state zundoquiet)
 avail_gb=$(df -P -B1 "$STORAGE" | awk 'NR == 2 { print int($4 / 1e9) }')
 if [ "$avail_gb" -ge 3 ]; then
   DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=$(( avail_gb - 1 )) PRESSURE_CRIT_PCT=0 \
-    PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_GB=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
+    PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_PCT=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
   { [ "$(undo_state zundoheavy)" = unblock-later ] && [ "$(undo_state zundoquiet)" = unblock ]; } \
     && ok "a B or C lift that would bring the disk under pressure waits for a later run" \
     || no "a B or C lift used up the room that keeps those rules waiting"
-  DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
-    PRUNE_TARGET_MARGIN_GB=$(( avail_gb - 1 )) ABS_SIZE_FLOOR_MB=1 run >/dev/null
-  { [ "$(undo_state zundoheavy)" = unblock-later ] && [ "$(undo_state zundoquiet)" = unblock ]; } \
-    && ok "a B or C lift waits rather than use the margin B and C prune back to" \
-    || no "a B or C lift used up the margin above the relaxed threshold"
+  # A 2% margin, with the relaxed threshold set so that the two add up to 1 to 2 GB under free
+  # space. Ignoring the margin would leave the 2 GB repo room on a disk over 50 GB.
+  read -r disk_b avail_b < <(df -P -B1 "$STORAGE" | awk 'NR == 2 { print $2, $4 }')
+  margin_gb=$(awk -v t="$disk_b" 'BEGIN { print t * 2 / 100 / 1e9 }')
+  relax_gb=$(awk -v a="$avail_b" -v m="$margin_gb" 'BEGIN { print int(a / 1e9 - m) - 1 }')
+  if [ "$relax_gb" -ge 0 ] && awk -v m="$margin_gb" 'BEGIN { exit !(m >= 1.1) }'; then
+    DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB="$relax_gb" PRESSURE_CRIT_PCT=0 \
+      PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_PCT=2 ABS_SIZE_FLOOR_MB=1 run >/dev/null
+    { [ "$(undo_state zundoheavy)" = unblock-later ] && [ "$(undo_state zundoquiet)" = unblock ]; } \
+      && ok "a B or C lift waits rather than use the margin B and C prune back to" \
+      || no "a B or C lift used up the margin above the relaxed threshold"
+  else
+    skip "the B or C lift margin (disk under 50 GB, or too little free)"
+  fi
 else
   skip "the B or C lift headroom (under 3 GB free here)"
 fi
@@ -4066,7 +4077,7 @@ EOF
   room(){
     local gb; gb=$(df -P -B1000000000 "$STORAGE" | awk 'NR == 2 { print $4 }')
     DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=$(( gb - 3 )) \
-      PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_GB=0 RULES=H "$@"
+      PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_PCT=0 RULES=H "$@"
   }
   room run >/dev/null
   { [ "$(undo_state zroomfarm4)" = unblock ] && [ "$(undo_state zroomquiet)" = unblock-later ]; } \

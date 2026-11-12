@@ -3,8 +3,8 @@ $ rad prune
 # home   /var/lib/radicle   audit /var/lib/radicle/prune-audit
 # disk   125.5 GB free (46.5%)   pressure 0% (rises under 54 GB free, full at 2 GB)
 # rules  A junk-name     >30d  seeds>=1  spares imports: history starts >14d before rad init  random-id names: seeds>=0
-#        B size          >500MiB & >=P95  >90d  seeds>=3                 waiting: no disk pressure
-#        C stale         >730d  seeds>=3                                 waiting: no disk pressure
+#        B size          >500MiB & >=P95  >90d  seeds>=3                 idle: no disk pressure
+#        C stale         >730d  seeds>=3                                 idle: no disk pressure
 #        D spam-batch    batch>=5  same desc>=80%  >7d  seeds>=0
 #        F media         >7d  seeds>=0  dump: >=64KiB, other<2KiB  ratio: >=6MiB, other<1/1000 of media  batch: >=5 repos, other<64KiB
 #        G parasite-peer >=10 repos  >=1MiB media  other<16KiB           reports only; --block-peers asks per peer
