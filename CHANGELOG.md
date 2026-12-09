@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Upgrading
+
+- **After a `rad unseed <rid>` by hand on a repo rad-prune pruned, also run `rad seed <rid>`**, or the next `--apply` blocks the repo again.
+
 ### Changed
 
 - **Under disk pressure, the size (B) and stale (C) rules stop once they have freed enough.** They prune their biggest repos first, until free space would be back at the relaxed threshold plus `PRUNE_TARGET_MARGIN_PCT` (5% of the disk), and leave the rest for a later run. They used to prune every repo that qualified whenever the disk was under any pressure, which could free far more space than needed ([details](./README.md#disk-pressure)).
@@ -12,6 +16,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Fixed
 
+- **A pruned repo whose block went missing is blocked again.** On a stalled node, the `rad unseed` before a block could run after it and delete it, so the node fetched the repo again. The next `--apply` now puts the block back and logs a `# reblocked:` line.
 - **Under disk pressure, the size (B) and stale (C) rules are no longer held back for good.** When either plans far more repos than usual, an unattended run now prunes its biggest repos up to the limit and counts that run toward the rule's usual, so after several such runs its limit can rise. A held rule's run did not count, so its usual never rose and every pressured run held it again while the disk filled ([details](./README.md#safety-and-recovery)).
 - **The undo no longer lifts withdrawn size (B) or stale (C) blocks right down to the relaxed threshold.** Growing storage soon brought back disk pressure, and those rules pruned the same repos again. The lifts now stop `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above it.
 - **The output header no longer shows 0% pressure while the size (B) and stale (C) rules are already pruning.** Pressure under 1% shows one decimal place.

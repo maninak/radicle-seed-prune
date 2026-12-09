@@ -1686,16 +1686,34 @@ if [ "$CMD" = quarantine ]; then
                    | { iconv -f UTF-8 -t UTF-8 -c 2>/dev/null || true; } \
                    | LC_ALL=C sed "$HIDDEN_CHARS_SED")
       fi
-      for d in "$quar"/z*; do
-        [ -d "$d" ] || continue
-        born=$(stat -c %Y "$d" 2>/dev/null) || continue
+      # One stat, one du and one numfmt for the whole quarantine, because a fork per repo takes
+      # a minute over a few thousand repos and storage-guard gives this listing 60 s.
+      dirs=()
+      for d in "$quar"/z*; do [ -d "$d" ] && dirs+=("$d"); done
+      declare -A born_of=() bytes_of=() keep_set=()
+      if [ ${#dirs[@]} -gt 0 ]; then
+        while read -r t p; do born_of[$p]=$t; done \
+          < <(stat -c '%Y %n' -- "${dirs[@]}" 2>/dev/null)
+        # Disk use, not file bytes: what deleting it gives back.
+        while IFS=$'\t' read -r b p; do bytes_of[$p]=$b; done \
+          < <(du -sB1 -- "${dirs[@]}" 2>/dev/null)
+        if [ ${#born_of[@]} = 0 ]; then
+          echo "# ERROR cannot read the ${#dirs[@]} repos in $quar" >&2
+          exit 1
+        fi
+      fi
+      if [ "$kept" != unreadable ]; then
+        while read -r k; do [ -n "$k" ] && keep_set[$k]=1; done <<<"$kept"
+      fi
+      qrows=(); sizes=()
+      for d in "${dirs[@]}"; do
+        born=${born_of[$d]:-}
         [ -n "$born" ] || continue
-        [ "$found" = 0 ] && printf '%-34s %8s %8s %10s  %-13s %s\n' RID SIZE 'HELD(d)' \
-                                   'DELETED IN' REASON NAME
+        rid=${d##*/}
         held=$(( (now - born) / 86400 ))
         if [ "$kept" = unreadable ]; then
           left=unknown
-        elif quar_kept "$d" "$kept"; then
+        elif [ -n "${keep_set[$rid]:-}" ] && [ ! -e "$STORAGE/$rid" ]; then
           left=kept
         elif [ "$born" -le "$quar_cut" ]; then
           left=due
@@ -1703,15 +1721,20 @@ if [ "$CMD" = quarantine ]; then
           # Rounded up, so "1d" means it goes within a day.
           left="$(( (born - quar_cut + 86399) / 86400 ))d"
         fi
-        # Disk use, not file bytes: what deleting it gives back.
-        bytes=$(du -sB1 "$d" 2>/dev/null | cut -f1)
-        rid=$(basename "$d")
-        printf '%-34s %8s %8s %10s  %s\n' "$rid" \
-               "$(numfmt --to=iec --suffix=B "${bytes:-0}")" "$held" "$left" \
-               "${pruned_why[$rid]:--}"
+        bytes=${bytes_of[$d]:-0}
+        qrows+=("$rid"$'\t'"$held"$'\t'"$left"$'\t'"${pruned_why[$rid]:--}")
+        sizes+=("$bytes")
         found=$((found+1))
-        total_bytes=$((total_bytes + ${bytes:-0}))
+        total_bytes=$((total_bytes + bytes))
       done
+      if [ "$found" -gt 0 ]; then
+        mapfile -t human < <(printf '%s\n' "${sizes[@]}" | numfmt --to=iec --suffix=B)
+        printf '%-34s %8s %8s %10s  %-13s %s\n' RID SIZE 'HELD(d)' 'DELETED IN' REASON NAME
+        for i in "${!qrows[@]}"; do
+          IFS=$'\t' read -r rid held left why <<<"${qrows[$i]}"
+          printf '%-34s %8s %8s %10s  %s\n' "$rid" "${human[$i]}" "$held" "$left" "$why"
+        done
+      fi
       if [ "$found" -gt 0 ]; then
         echo
         echo "# $(count "$found" repo repos), $(numfmt --to=iec --suffix=B "$total_bytes")." \
