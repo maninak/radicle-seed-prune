@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  nix:
+    name: nix flake check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      # `flake.lock` is not committed. flake.nix pins nixpkgs by revision, so a lock adds only
+      # a narHash. Revisit if a second input arrives, or if the flake ever tracks a branch.
+
+      # Builds the package, runs the suite against the installed script, and evaluates the
+      # NixOS module
+      - name: Check
+        run: nix flake check --print-build-logs

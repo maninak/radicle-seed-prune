@@ -39,6 +39,34 @@ chmod +x rad-prune
 sudo mv rad-prune /usr/local/bin/
 ```
 
+### NixOS
+
+The flake carries the package and a NixOS module with a timer. It uses the `rad` of `services.radicle`, and each run is a dry run until you set `apply`.
+
+```nix
+{
+  inputs.rad-prune.url = "github:maninak/radicle-seed-prune";
+
+  outputs = { nixpkgs, rad-prune, ... }: {
+    nixosConfigurations.seed = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        rad-prune.nixosModules.default
+        {
+          services.rad-prune = {
+            enable = true;
+            schedule = "Sun 04:17";
+            # apply = true;  # after reading a few plans in `journalctl -u rad-prune`
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+`user` and `radHome` default to `radicle` and `/var/lib/radicle`, as `services.radicle` sets them up. Settings go in `services.rad-prune.environment`, for example `services.rad-prune.environment.RULES = "BC";`. Commands run by hand as `radicle` need the node's mount namespace for its `config.json`, as nixpkgs' `rad-system` wrapper does for `rad`. Without NixOS, `nix run github:maninak/radicle-seed-prune` runs it with the `rad` on your `PATH`.
+
 ### Requirements
 
 - `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, glibc's `iconv` and coreutils on `PATH`.
@@ -409,6 +437,8 @@ ABS_SIZE_FLOOR_MB=1000 STALE_YEARS_DAYS=99999 rad prune
 ## Run it on a schedule
 
 After a reviewed first run, a weekly cron keeps the seed trimmed. Leaving out `--force` keeps both safety stops on: the runaway caps, and the hold on a rule that plans far more repos than usual.
+
+On NixOS, the module's timer does this instead (see NixOS above).
 
 Cron runs with a minimal environment, so `HOME` and `PATH` have to be spelled out. Substitute the user your node runs as:
 

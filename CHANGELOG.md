@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format is based on 
 
 - **After a `rad unseed <rid>` by hand on a repo rad-prune pruned, also run `rad seed <rid>`**, or the next `--apply` blocks the repo again.
 
+### Added
+
+- **A Nix flake**, with the package and a NixOS module that runs rad-prune on a timer, a dry run unless `apply` is set. It uses the host's `rad`. See the README's NixOS section. Thanks to John Hamelink, whose NixOS packaging of 0.8.0 prompted it.
+
 ### Changed
 
 - **Under disk pressure, the size (B) and stale (C) rules stop once they have freed enough.** They prune their biggest repos first, until free space would be back at the relaxed threshold plus `PRUNE_TARGET_MARGIN_PCT` (5% of the disk), and leave the rest for a later run. They used to prune every repo that qualified whenever the disk was under any pressure, which could free far more space than needed ([details](./README.md#disk-pressure)).

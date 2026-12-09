@@ -4159,7 +4159,8 @@ stripped=$(sed "s/$esc\[[0-9;]*m//g" <<<"$coloured")
   && grep -qE "^${esc}\[2mzjunk1${esc}\[0m .*${esc}\[31mjunk-name${esc}\[0m" <<<"$coloured" \
   && [ "$(untimed <<<"$stripped")" = "$(untimed <<<"$plain_again")" ]; } \
   && ok "FORCE_COLOR colours the run, over the same text a pipe gets" \
-  || no "the coloured run differs from the plain one, or carries no colour"
+  || { no "the coloured run differs from the plain one, or carries no colour"
+       diff <(untimed <<<"$stripped") <(untimed <<<"$plain_again") | head -20 >&2; }
 nocolour=$(NO_COLOR=1 FORCE_COLOR=1 DISK_AWARE=0 run)
 ! grep -q "$esc" <<<"$nocolour" \
   && ok "NO_COLOR wins over FORCE_COLOR" \

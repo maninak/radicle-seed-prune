@@ -3,7 +3,9 @@
 # is what GNU find does when a live node deletes a repo dir mid-walk. Put its dir first on PATH to
 # make every walk in the scan race-fail deterministically.
 set -uo pipefail
-real=$(PATH="$(getconf PATH)" command -v find)
+# The shim's dir leads PATH, so the rest of PATH holds the real one (getconf PATH has none
+# in a Nix build)
+real=$(PATH=${PATH#"${0%/*}:"} command -v find)
 "$real" "$@"
 echo "find: '${1:-?}/zvanished99': No such file or directory" >&2
 exit 1

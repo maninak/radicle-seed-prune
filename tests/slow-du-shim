@@ -4,7 +4,9 @@
 # walk first sleeps for the Nth number in $RSP_DU_SLEEPS (0 once they run out), counting calls
 # in the file $RSP_DU_CALLS. Every other du call goes straight through.
 set -uo pipefail
-real=$(PATH="$(getconf PATH)" command -v du)
+# The shim's dir leads PATH, so the rest of PATH holds the real one (getconf PATH has none
+# in a Nix build)
+real=$(PATH=${PATH#"${0%/*}:"} command -v du)
 if [ "${1:-}" = -sb ] && [ "${2:-}" = --apparent-size ]; then
   echo x >> "$RSP_DU_CALLS"
   n=$(wc -l < "$RSP_DU_CALLS")

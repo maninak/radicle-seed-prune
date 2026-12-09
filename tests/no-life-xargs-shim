@@ -4,7 +4,9 @@
 # PATH to make the ref-date walk read nothing while every other phase works, which is the shape
 # of any run whose worker interpreter is missing.
 set -uo pipefail
-real=$(PATH="$(getconf PATH)" command -v xargs)
+# The shim's dir leads PATH, so the rest of PATH holds the real one (getconf PATH has none
+# in a Nix build)
+real=$(PATH=${PATH#"${0%/*}:"} command -v xargs)
 for a in "$@"; do
   case "$a" in
     *life.sh) echo "xargs: bash: No such file or directory" >&2; exit 127 ;;

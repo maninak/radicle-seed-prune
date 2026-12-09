@@ -3,7 +3,9 @@
 # Put its dir first on PATH to make the prune's re-dating step fail while the move itself
 # works, which is the shape of a quarantine on a filesystem that will not take a timestamp.
 set -uo pipefail
-real=$(PATH="$(getconf PATH)" command -v touch)
+# The shim's dir leads PATH, so the rest of PATH holds the real one (getconf PATH has none
+# in a Nix build)
+real=$(PATH=${PATH#"${0%/*}:"} command -v touch)
 for a in "$@"; do
   case "$a" in
     */quarantine/*) exit 1 ;;
