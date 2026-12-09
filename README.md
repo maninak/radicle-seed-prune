@@ -387,6 +387,7 @@ Every setting is an environment variable. Defaults shown.
 | `CACHE_DIR`          | `$AUDIT_DIR/cache` | Where that reading is kept                                      |
 | `PLAN_COLLAPSE_ROWS` | `20`    | When the plan holds at least this many `spam-batch` (or `media-batch`) repos, it shows them as one line |
 | `PLAN_FULL`          | `0`     | `1` lists every plan row and every evidence table entry, untruncated       |
+| `LOCK_WAIT`          | `120`   | Seconds a run with no terminal waits for another run's lock before it aborts with exit 5; `0` aborts at once |
 | `NEAR_PCT`           | `20`    | A row's `NEAR` column names any threshold it cleared by less than this share of the threshold; `0` marks nothing |
 | `PROGRESS_SECS`      | `60`    | Seconds between progress lines when the output is not a terminal (cron, a log file); `0` turns off all progress reporting |
 

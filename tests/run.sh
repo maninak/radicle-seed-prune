@@ -2090,7 +2090,7 @@ mkdir -p "$AUDIT_DIR/quarantine/zlockq"; touch -d '30 days ago' "$AUDIT_DIR/quar
 : > "$RSP_HOME/.stub_block"
 if command -v flock >/dev/null 2>&1; then
   exec 8>> "$AUDIT_DIR/run.lock"; flock -n 8
-  out=$(DISK_AWARE=0 "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null 2>&1); rc=$?
+  out=$(LOCK_WAIT=0 DISK_AWARE=0 "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null 2>&1); rc=$?
   qout=$("$SCRIPT" quarantine purge 2>&1); qrc=$?
   exec 8>&-
   { [ "$rc" = 5 ] && [ "$qrc" = 5 ] && grep -qF "holds $AUDIT_DIR/run.lock" <<<"$out" \

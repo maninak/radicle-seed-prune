@@ -720,6 +720,7 @@ CACHE_DIR="${CACHE_DIR:-$AUDIT_DIR/cache}"
 # repo's own metadata are always listed in full, since those want human eyes.
 PLAN_COLLAPSE_ROWS="${PLAN_COLLAPSE_ROWS:-20}"   # group size at which a corpus verdict folds
 PLAN_FULL="${PLAN_FULL:-0}"                      # 1 lists every row whatever the verdict
+LOCK_WAIT="${LOCK_WAIT:-120}"  # seconds an unattended run waits for the run lock; 0 aborts at once
 NEAR_PCT="${NEAR_PCT:-20}"     # % of a threshold that still counts as near it; 0 marks none
 # Normalised here: the shell compares it to 1 while awk would take PLAN_FULL=true as on,
 # unfolding the rows yet still telling the reader to set PLAN_FULL=1.
@@ -1410,7 +1411,7 @@ for knob in ABS_SIZE_FLOOR_MB REL_PCTL OUTLIER_STALE_DAYS JUNK_STALE_DAYS STALE_
             PRESSURE_CRIT_GB PRUNE_TARGET_MARGIN_PCT ABS_SIZE_FLOOR_MB_AGG REL_PCTL_AGG \
             OUTLIER_STALE_DAYS_AGG JUNK_STALE_DAYS_AGG SPAM_STALE_DAYS_AGG STALE_YEARS_DAYS_AGG \
             MIN_OTHER_SEEDS_AGG \
-            QUARANTINE_DAYS UNDO_MAX_COUNT UNDO_MAX_GB PLAN_COLLAPSE_ROWS NEAR_PCT JOBS; do
+            QUARANTINE_DAYS UNDO_MAX_COUNT UNDO_MAX_GB PLAN_COLLAPSE_ROWS NEAR_PCT JOBS LOCK_WAIT; do
   case "${!knob}" in
     0) ;;
     ''|0*|*[!0-9]*|?????????????*)
@@ -1457,8 +1458,13 @@ if [ "$lock_needed" = 1 ] && [ -d "$AUDIT_DIR" ]; then
     echo "# WARN cannot open $lock_file, so nothing stops a second rad prune run changing" \
          "storage or the quarantine while this one does." >&2
   else
+    # An unattended run waits LOCK_WAIT, because storage-guard takes the lock for seconds
+    # every five minutes and a scheduled run that lands on it would be lost.
+    lock_wait=-n
+    [ "$CMD" != quarantine ] && [ ! -t 0 ] && [ "$LOCK_WAIT" != 0 ] && lock_wait="-w $LOCK_WAIT"
     lock_rc=0
-    lock_err=$(flock -n -E 75 "$lock_fd" 2>&1) || lock_rc=$?
+    # shellcheck disable=SC2086 # lock_wait is one or two words on purpose
+    lock_err=$(flock $lock_wait -E 75 "$lock_fd" 2>&1) || lock_rc=$?
     if [ "$lock_rc" = 75 ]; then
       echo "# ABORT: another rad prune run is changing storage or the quarantine (it holds" \
            "$lock_file). Nothing was touched." >&2
@@ -5591,7 +5597,7 @@ while [ "$nfull" -lt "$nplanned" ] && IFS= read -r log; do
     past=$(awk -F'\t' -v l="$letter" '$1 == l { print $2 }' "$tmp/ratchet-onelog")
     printf '%s\t%s\n' "$letter" "${past:-0}" >> "$tmp/ratchet-past"
   done < "$tmp/ratchet-planned"
-done < <(tac "$tmp/ratchet-readable")
+done < <(tac "$tmp/ratchet-readable" 2>/dev/null)
 
 # rule \t planned \t usual \t limit, for every rule this run would hold back. Fewer than
 # three past runs is no baseline, so nothing is held. --force holds nothing either, so no hold
