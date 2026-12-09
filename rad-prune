@@ -5168,8 +5168,8 @@ sort -t$'\t' -k2,2nr "$tmp/plan" > "$tmp/plan.sorted"
 # Every repo in the plan counts toward the target, whichever rule, since its prune moves it out
 # of storage this run. B and C fill the rest biggest first, the order of plan.sorted, so the
 # target costs the fewest repos, and the last one can overshoot it by its own size. A rule the
-# ratchet holds back below frees less than counted here, and the next run, still under
-# pressure, makes it up. With DISK_AWARE=0 there is no threshold to aim at, so no cut.
+# ratchet holds back below may prune fewer of these than counted here, so the run can free less
+# than the target. With DISK_AWARE=0 there is no threshold to aim at, so no cut.
 # Copies still inside their quarantine window count as freed too, since a purge frees them
 # within QUARANTINE_DAYS. Without them, a second --apply in the same week would prune again
 # for the space the first run's copies are about to give back.
@@ -5513,7 +5513,9 @@ done < "$tmp/ratchet-recent"
 # rule \t repos, one line per past run and rule this run plans. A run in which a rule pruned
 # nothing counts as 0, because that is part of what the rule usually does. A run in which the
 # rule was off or held back is no sample: counted as 0 it would pull the usual down every week
-# the rule waits, until even an ordinary week is held.
+# the rule waits, until even an ordinary week is held. A B or C rule released up to its limit
+# under disk pressure (see the apply step) did prune, so that run is a sample at what it pruned.
+# Otherwise its usual could never rise, and every pressured run would hold it again.
 # Audit logs older than 0.8.0 do not say which rules were on, and are read as all of them.
 # A repo re-pruned by the same rule after this tool's undo let it back, or after a failed
 # removal, is no sign of a rule gone wrong, so it does not count towards a hold (the runaway
@@ -5590,6 +5592,17 @@ if [ "$nratchet" -ge 3 ] && [ "$FORCE" = 0 ]; then
     fi
   done < "$tmp/ratchet-planned"
 fi
+
+# Under disk pressure a held size (B) or stale (C) rule is released up to its limit, biggest
+# first, instead of pruning nothing. A held rule's run is no sample of its usual, so holding all
+# of it would hold it again every pressured run while the disk fills. Released, a rule gone
+# wrong prunes at most its limit a run. Exempting B and C from the ratchet instead would leave
+# only the runaway caps between a bug in them and the biggest repos.
+bc_release=0
+[ "$DISK_AWARE" = 1 ] && [ "$space_rules" = 1 ] && bc_release=1
+released() {   # $1 = rule letter
+  [ "$bc_release" = 1 ] && { [ "$1" = B ] || [ "$1" = C ]; }
+}
 
 # One awk for the whole table, since a plan can run to hundreds of rows. Two passes: the first
 # counts each verdict so the second knows what to fold.
@@ -5677,8 +5690,13 @@ if [ -s "$tmp/held" ]; then
   header_line "" "HELD BACK as these rules planned far more repos than usual. --force or a yes" \
                  "at the prompt lets them through:"
   while IFS=$'\t' read -r letter planned usual limit; do
-    echo "#          $(rule_label "$letter"): $planned repos planned, usually $usual a run" \
-         "(limit $limit)"
+    if released "$letter"; then
+      echo "#          $(rule_label "$letter"): $planned repos planned, usually $usual a run" \
+           "(limit $limit). Under disk pressure an unattended run prunes its $limit biggest."
+    else
+      echo "#          $(rule_label "$letter"): $planned repos planned, usually $usual a run" \
+           "(limit $limit)"
+    fi
   done < "$tmp/held"
 fi
 
@@ -6192,16 +6210,29 @@ fi
 nheld=0
 if [ "$CONFIRMED" = 0 ] && [ -s "$tmp/held" ]; then
   while IFS=$'\t' read -r letter planned usual limit; do
-    echo "# HELD BACK $(rule_label "$letter"): $planned repos planned, usually $usual a run" \
-         "(limit $limit). None of them is pruned this run." >&2
+    if released "$letter"; then
+      echo "# HELD BACK $(rule_label "$letter"): $planned repos planned, usually $usual a run" \
+           "(limit $limit). Under disk pressure its $limit biggest are pruned, the rest wait." >&2
+    else
+      echo "# HELD BACK $(rule_label "$letter"): $planned repos planned, usually $usual a run" \
+           "(limit $limit). None of them is pruned this run." >&2
+    fi
   done < "$tmp/held"
   echo "# Review them in the plan above, then re-run with --force (unattended), or confirm" \
        "interactively. The rest of the plan goes ahead, unless the runaway caps stop it." >&2
-  awk -F'\t' -v map="$RULE_OF_REASON" -v heldfile="$tmp/held" '
+  # A released rule keeps its first rows up to its limit, and plan.sorted is biggest first. A
+  # repeat the ratchet did not count takes one of those rows too, so the rule prunes no more
+  # than its limit.
+  awk -F'\t' -v map="$RULE_OF_REASON" -v heldfile="$tmp/held" -v release="$bc_release" '
       BEGIN { n = split(map, pairs, " ")
               for (i = 1; i <= n; i++) { split(pairs[i], kv, ":"); rule[kv[1]] = kv[2] }
-              while ((getline line < heldfile) > 0) { split(line, f, "\t"); held[f[1]] = 1 } }
-      !((($5 in rule) ? rule[$5] : $5) in held)' "$tmp/plan.sorted" > "$tmp/plan.kept"
+              while ((getline line < heldfile) > 0) {
+                split(line, f, "\t"); held[f[1]] = 1
+                if (release == 1 && (f[1] == "B" || f[1] == "C")) room[f[1]] = f[4]
+              } }
+      { r = ($5 in rule) ? rule[$5] : $5 }
+      !(r in held)               { print; next }
+      (r in room) && room[r] > 0 { print; room[r]-- }' "$tmp/plan.sorted" > "$tmp/plan.kept"
   mv "$tmp/plan.kept" "$tmp/plan.sorted"
   # Counted from the plan, since a held rule's re-pruned repos leave it too (see the ratchet).
   nheld=$(( nplan - $(wc -l < "$tmp/plan.sorted") ))
@@ -6266,12 +6297,18 @@ blocked_now > "$tmp/blocked-before" || was_blocked_ok=0
 
 open_audit
 # Held rules' rows are not in the plan below, so the log names them: the ratchet reads these
-# logs, and a reader needs to tell a held rule from a quiet week.
+# logs, and a reader needs to tell a held rule from a quiet week. A released rule is no
+# "held back" line, because the ratchet skips a run with one as no sample of that rule.
 { printf '# plan=%s repos / %s GiB\n' "$nplan" "$gib"
   if [ "$nheld" -gt 0 ]; then
     while IFS=$'\t' read -r letter planned usual limit; do
-      printf '# held back: rule %s, %s repos (usual %s, limit %s)\n' \
-             "$letter" "$planned" "$usual" "$limit"
+      if released "$letter"; then
+        printf '# released under disk pressure: rule %s, up to %s of %s repos (usual %s, limit %s)\n' \
+               "$letter" "$limit" "$planned" "$usual" "$limit"
+      else
+        printf '# held back: rule %s, %s repos (usual %s, limit %s)\n' \
+               "$letter" "$planned" "$usual" "$limit"
+      fi
     done < "$tmp/held"
   fi
   # The deny-list line each denied repo was pruned for, so a bad line can be traced.

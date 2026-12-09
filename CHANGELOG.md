@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Fixed
 
+- **Under disk pressure, the size (B) and stale (C) rules are no longer held back for good.** When either plans far more repos than usual, an unattended run now prunes its biggest repos up to the limit and counts that run toward the rule's usual, so after several such runs its limit can rise. A held rule's run did not count, so its usual never rose and every pressured run held it again while the disk filled ([details](./README.md#safety-and-recovery)).
 - **The undo no longer lifts withdrawn size (B) or stale (C) blocks right down to the relaxed threshold.** Growing storage soon brought back disk pressure, and those rules pruned the same repos again. The lifts now stop `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above it.
 - **The output header no longer shows 0% pressure while the size (B) and stale (C) rules are already pruning.** Pressure under 1% shows one decimal place.
 

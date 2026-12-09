@@ -3506,6 +3506,40 @@ out=$(RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
 { [ "$rc" = 4 ] && [ -e "$STORAGE/ztwoyr3" ]; } \
   && ok "a rule with fewer than three samples of its own is held at the floor" \
   || no "one forced wave set a rule's limit for the next one (rc=$rc)"
+
+# Under disk pressure a held stale (C) rule prunes its biggest repos up to its limit, and that
+# run is a sample of its usual. Held instead, C would be no sample and be held again every
+# pressured run while the disk fills. Two samples of 6 and three held runs leave C at the floor
+# of 1, and it plans 4. The run prunes ztwoyr3, the biggest, and makes C's third sample, so the
+# next run's usual is 6 and the 3 left are not held. Rule A, also over its limit, stays held.
+build_fixture; assert_isolated
+fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "fake 10240 9240 1000 90% /"' > "$fakedf/df"
+chmod +x "$fakedf/df"
+for i in 1 2; do past_run "$i" stale:6; done
+for i in 3 4 5; do past_run "$i" held:C; done
+head -c 400000 /dev/urandom > "$STORAGE/ztwoyr3/objects/pack/filler"
+head -c 300000 /dev/urandom > "$STORAGE/zheavy/objects/pack/filler"
+pressed="DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0"
+pressed="$pressed PRESSURE_CRIT_GB=0 RULES=AC RATCHET_FLOOR=1"
+out=$(env PATH="$fakedf:$PATH" $pressed "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null 2>&1)
+rc=$?
+left=""
+for rid in ztwoyr3 zheavy zridin25 zspaced26 zjunk1 zbar8 zhexid23 zhexzero27; do
+  [ -e "$STORAGE/$rid" ] && left+="$rid "
+done
+# The past runs' logs are dated 2026-01, so this run's sorts last.
+log=$(ls "$AUDIT_DIR"/prune-2*Z.log | tail -n 1)
+next=$(env PATH="$fakedf:$PATH" $pressed "$SCRIPT" 2>&1)
+{ [ "$rc" = 4 ] && [ "$left" = "zheavy zridin25 zspaced26 zjunk1 zbar8 zhexid23 zhexzero27 " ] \
+  && grep -q '^# released under disk pressure: rule C, up to 1 of 4 repos' "$log" \
+  && ! grep -q '^# held back: rule C,' "$log" && grep -q '^# held back: rule A,' "$log" \
+  && ! grep -q '#          the stale rule (C): ' <<<"$next" \
+  && grep -q '#          the junk-name rule (A): ' <<<"$next"; } \
+  && ok "under disk pressure a held B or C rule prunes its biggest up to its limit, as a sample" \
+  || no "a held stale rule under pressure pruned other than its limit's biggest, or was no sample (rc=$rc, left: $left)"
+
 # Any spelling of RULES that rule_on accepts is read back the same way from the log.
 build_fixture; assert_isolated
 for i in 1 2 3; do past_run "$i" $REST stale:4 rules:A,B,C,D,E,F; done
