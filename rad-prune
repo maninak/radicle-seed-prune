@@ -383,9 +383,11 @@ MEDIA_TEXT_NAMES="\
 readme|license|licence|copying|notice|authors|contributors|changelog|changes|\
 makefile|dockerfile|justfile|rakefile|gemfile|procfile|vagrantfile|codeowners|manifest|\
 .gitignore|.gitattributes|.editorconfig|.env"
-# The floor only ignores trivia; the text budget tells a dump from a project. Low because
-# image spam is many small files: a 1 MiB floor would spare fifty hotlink-sized jpegs.
-MEDIA_MIN_BYTES="${MEDIA_MIN_BYTES:-65536}"      # media bytes below which a repo is not judged
+# The text budget tells a dump from a project. The floor stays low because image spam is many
+# small files: a 1 MiB floor would spare fifty hotlink-sized jpegs. It is no lower, because a
+# README and one small screenshot is a project's page: on radicle.at in 2026-10 the one such
+# repo 0.8.0 still flagged held 210 KB of media, and the smallest dump 305 KB.
+MEDIA_MIN_BYTES="${MEDIA_MIN_BYTES:-262144}"      # media bytes below which a repo is not judged
 # Everything that is NOT media, added up, must stay under this. A project carries more.
 MEDIA_TEXT_MAX_BYTES="${MEDIA_TEXT_MAX_BYTES:-2048}"
 # The batch path's wider budget. A README this big is a document, and spares the repo anyway.
@@ -526,7 +528,31 @@ rule_label() {
   esac
 }
 
+# --- amounts of free space that follow the disk --- PRESSURE_RELAX_GB and DISK_DROP_WARN_GB
+# were measured on radicle.at's 252 GiB disk. disk_scaled shrinks each in proportion to a
+# smaller disk (size / 250 GiB of it), so a 30 GB disk gets the same share of itself, where 20
+# GB is two thirds of the disk. A bigger disk keeps the measured amount. A PRESSURE_RELAX_GB
+# set in the environment is used as given. DISK_DROP_WARN_GB is not a setting. MAX_PRUNE_GB
+# and UNDO_MAX_GB stay fixed: the biggest repo of a full-pressure plan can push it past a
+# scaled cap, which aborts the run, and a scaled lift budget never fits a repo bigger than it.
+DISK_SCALE_REF_GIB=250   # radicle.at's 252 GiB, rounded down so that disk keeps every amount
+# Bytes of the disk storage is on, or 0 when df cannot say, which keeps the measured amounts.
+# Both amounts act only with DISK_AWARE=1, where a run that cannot read the size stops.
+disk_size=$(df -Pk "$STORAGE" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $2 * 1024 }') \
+  || true
+# Whole GB, since the settings take whole numbers, and at least 1.
+disk_scaled() {
+  awk -v gb="$1" -v size="${disk_size:-0}" -v ref="$DISK_SCALE_REF_GIB" 'BEGIN {
+    share = size / (ref * 1073741824)
+    if (size <= 0 || share > 1) share = 1
+    x = int(gb * share + 0.5)
+    print (x < 1) ? 1 : x }'
+}
+
 MAX_PRUNE_COUNT="${MAX_PRUNE_COUNT:-1000}"       # runaway guards (abort unless --force)
+# GiB one plan may prune. 2 TB disk: 4% of it. 30 GB disk: more than the disk, so there only
+# MAX_PRUNE_COUNT and the ratchet below stop a rule gone wrong, since the biggest repo of a
+# full-pressure plan can push it past a smaller cap, which aborts the run.
 MAX_PRUNE_GB="${MAX_PRUNE_GB:-80}"
 # The fixed caps catch only a plan too big at once. At 2.5 GiB a week a plan could creep for a
 # year under MAX_PRUNE_GB, and under disk pressure the thresholds loosen. So each rule's share
@@ -545,19 +571,31 @@ MAX_SCAN_FAIL_PCT="${MAX_SCAN_FAIL_PCT:-10}"     # abort if this share of storag
 # is interpolated toward its AGGRESSIVE value below. DISK_AWARE=0 always uses relaxed values.
 # Hard safety floors (>=1 other seed, the exclusions) never scale.
 DISK_AWARE="${DISK_AWARE:-1}"
+# Relaxed free-space threshold: the larger of a percent of the disk and GB (10^9 bytes).
+# Above it rules B and C wait, so it is the room a seed keeps for growth before it prunes
+# honest projects for space. On radicle.at a fifth is about two weeks at the fastest growth
+# measured there, 4 GiB a day. 30 GB disk: 6 GB, 2 TB: 400 GB. The GB floor scales to about
+# 7.5% of a smaller disk, so at defaults it decides only when PRESSURE_RELAX_PCT is lowered.
 PRESSURE_RELAX_PCT="${PRESSURE_RELAX_PCT:-20}"   # >= max(pct,gb) free  -> pressure 0 (relaxed)
-PRESSURE_RELAX_GB="${PRESSURE_RELAX_GB:-20}"
+PRESSURE_RELAX_GB="${PRESSURE_RELAX_GB:-$(disk_scaled 20)}"
+# Critical free-space threshold: the smaller of a percent of the disk and GB. At or under it
+# pressure is full and the quarantine is emptied. The GB is not scaled to the disk, because
+# it is room the node needs to keep fetching until the next run, a few fetches at
+# radicle-node's default 500 MiB pack limit on any disk. 30 GB disk: 2 GB, 2 TB: 2 GB.
 PRESSURE_CRIT_PCT="${PRESSURE_CRIT_PCT:-10}"     # <= min(pct,gb) free -> pressure 1 (max)
 PRESSURE_CRIT_GB="${PRESSURE_CRIT_GB:-2}"
 # Percent of the disk's size above the relaxed free-space threshold that rules B and C prune
-# back to, then stop. A percent scales with the disk, as PRESSURE_RELAX_PCT does. Larger means
-# rarer, bigger prunes. 0 stops them just past the threshold.
+# back to, then stop. It is the growth a seed can take before pressure returns, so it sets how
+# often they prune for space. On radicle.at 5% is 13.5 GB, half a week to ten weeks of its
+# measured growth (4 GiB a day at the fastest, 1.4 GB a week at the slowest). A percent scales
+# with the disk, as PRESSURE_RELAX_PCT does. 30 GB disk: 1.5 GB, so they stop at 7.5 GB free.
+# 2 TB: 100 GB. Larger means rarer, bigger prunes. 0 stops them just past the threshold.
 PRUNE_TARGET_MARGIN_PCT="${PRUNE_TARGET_MARGIN_PCT:-5}"
 # GB of free space that may vanish since the last run history.log records, beyond what storage
 # and the quarantine grew by, before a warning that something else is filling the disk.
 # Pressure reads one sample of free space, so a cache filling the disk for a few hours steers a
-# whole run.
-DISK_DROP_WARN_GB=10
+# whole run. 30 GB disk: 1, a quarter of the 4 GB band pressure rises over. 2 TB: 10.
+DISK_DROP_WARN_GB=$(disk_scaled 10)
 # Max age in days of that baseline line. history.log gains a line only from a run with a plan,
 # and against a months-old line, slow log and cache growth passes DISK_DROP_WARN_GB every week.
 # Just over one weekly cycle.
@@ -609,7 +647,11 @@ COPY_MIN_PCT=50                                  # % of the branches' bytes thos
 # again. Only a block an audit log explains is lifted.
 UNDO="${UNDO:-1}"                                # 0 lifts no block
 UNDO_MAX_COUNT="${UNDO_MAX_COUNT:-200}"          # deleted repos unblocked in one run
-UNDO_MAX_GB="${UNDO_MAX_GB:-10}"                 # GiB those repos held when pruned, per run
+# GiB those repos held when pruned, per run. A deleted repo over it is never lifted, and the
+# verdicts UNDO_CHANGED withdraws reach 2G, so it stays 10 on any disk. Lifts of size (B) and
+# stale (C) blocks also wait for room above the relaxed threshold (bc_room), which follows the
+# disk.
+UNDO_MAX_GB="${UNDO_MAX_GB:-10}"
 # Verdicts an older version reached that this one no longer trusts, as version:reason:max. A
 # block made for that reason by a version below the one named is lifted; a repo bigger than max
 # (K, M or G) when pruned stays blocked, since bringing it back costs a fetch of that size. An
@@ -622,15 +664,18 @@ UNDO_MAX_GB="${UNDO_MAX_GB:-10}"                 # GiB those repos held when pru
 #   size-outlier, stale: before 0.8.0 these pruned at any free space, and now wait for disk
 #   pressure. All 900 such verdicts on radicle.at (31.4 GiB, none over 1.93 GiB) came with no
 #   pressure, where 0.8.0 prunes none.
+#   media-dump, media-batch at 0.9.0: MEDIA_MIN_BYTES rose from 64 to 256 KiB, so a repo under
+#   512K when pruned may be one the rule now leaves alone. The rule prunes it again if not.
+# The first entry naming a reason that withdraws a block applies, so older versions go first.
 UNDO_CHANGED="0.8.0:media-dump:32M 0.8.0:media-batch:32M 0.8.0:link-farm:512M"
 UNDO_CHANGED+=" 0.8.0:size-outlier:2G 0.8.0:stale:2G"
+UNDO_CHANGED+=" 0.9.0:media-dump:512K 0.9.0:media-batch:512K"
 # Repos known to be wrongly pruned as media that rule F still flags, as rid:version. A media
 # verdict on one is lifted whatever the budget, and rule F spares it until the release named,
 # which must fix the rule or drop the entry. Other rules judge it as usual. A dev build of that
 # release counts as past it, so the expiry warning comes while that release is made. More than
 # a handful here is a rule to fix.
-#   z3przuV9nGYpx5hmgPG65miGhS68Q: a docs repo of screenshots, media-dump.
-UNDO_PARDON="z3przuV9nGYpx5hmgPG65miGhS68Q:0.9.0"
+UNDO_PARDON=""
 # Repos known to be wrongly pruned as junk-name that the current rules already spare, as
 # rid:version. A junk-name block on one is lifted within UNDO_MAX_COUNT and UNDO_MAX_GB, and
 # every rule judges it as usual, so one that turns into a dump is still pruned. An entry goes

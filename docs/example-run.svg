@@ -23,7 +23,7 @@
 <text x="18" y="149" xml:space="preserve"><tspan class="d">#        </tspan>B size          &gt;500MiB &amp; &gt;=P95  &gt;90d  seeds&gt;=3                 <tspan class="y">idle: no disk pressure</tspan></text>
 <text x="18" y="168" xml:space="preserve"><tspan class="d">#        </tspan>C stale         &gt;730d  seeds&gt;=3                                 <tspan class="y">idle: no disk pressure</tspan></text>
 <text x="18" y="187" xml:space="preserve"><tspan class="d">#        </tspan>D spam-batch    batch&gt;=5  same desc&gt;=80%  &gt;7d  seeds&gt;=0</text>
-<text x="18" y="206" xml:space="preserve"><tspan class="d">#        </tspan>F media         &gt;7d  seeds&gt;=0  dump: &gt;=64KiB, other&lt;2KiB  ratio: &gt;=6MiB, other&lt;1/1000 of media  batch: &gt;=5 repos, other&lt;64KiB</text>
+<text x="18" y="206" xml:space="preserve"><tspan class="d">#        </tspan>F media         &gt;7d  seeds&gt;=0  dump: &gt;=256KiB, other&lt;2KiB  ratio: &gt;=6MiB, other&lt;1/1000 of media  batch: &gt;=5 repos, other&lt;64KiB</text>
 <text x="18" y="225" xml:space="preserve"><tspan class="d">#        </tspan>G parasite-peer &gt;=10 repos  &gt;=1MiB media  other&lt;16KiB           reports only; --block-peers asks per peer</text>
 <text x="18" y="244" xml:space="preserve"><tspan class="d">#        </tspan>H malware       identity: words&gt;=3 in &gt;=2 &amp; &gt;=50% of its repos  reports only; MALWARE_PRUNE=1 prunes an identity's repos</text>
 <text x="18" y="263" xml:space="preserve"><tspan class="d"># spared </tspan>9 pinned, 6 private, 0 own, 0 in keep.txt</text>

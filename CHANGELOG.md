@@ -4,29 +4,28 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
-### Upgrading
-
-- **After a `rad unseed <rid>` by hand on a repo rad-prune pruned, also run `rad seed <rid>`**, or the next `--apply` blocks the repo again.
-
 ### Added
 
-- **A Nix flake**, with the package and a NixOS module that runs rad-prune on a timer, a dry run unless `apply` is set. It uses the host's `rad`. See the README's NixOS section. Thanks to John Hamelink, whose NixOS packaging of 0.8.0 prompted it.
+- **A Nix flake**, with the package and a NixOS module that runs rad-prune daily, using the host's `rad` ([details](./README.md#nixos)). Each run is a dry run until `apply` or `recommended` is set. `recommended = true` applies, blocks the peers and identities the rules name, and prunes every repo of an identity the malware rule (H) names, which can be a security researcher's. Thanks to John Hamelink, whose NixOS packaging of 0.8.0 prompted this.
 
 ### Changed
 
-- **Under disk pressure, the size (B) and stale (C) rules stop once they have freed enough.** They prune their biggest repos first, until free space would be back at the relaxed threshold plus `PRUNE_TARGET_MARGIN_PCT` (5% of the disk), and leave the rest for a later run. They used to prune every repo that qualified whenever the disk was under any pressure, which could free far more space than needed ([details](./README.md#disk-pressure)).
+- **Under disk pressure, the size (B) and stale (C) rules stop once they have freed enough** ([details](./README.md#disk-pressure)). They prune their biggest repos first, until free space would be `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above the point where pressure starts, and leave the rest for a later run. They used to prune every repo that qualified, which could free far more space than needed.
+- **A repo pruned for size (B) or staleness (C) is unblocked whenever one of its delegates pushes to it, however often it was pruned before**, once there is room for it ([details](./README.md#blocks-the-tool-lifts-on-its-own)). It used to stay blocked for good after the first lift. All other rules still lift a block at most once.
+- **A repo of a README and a small screenshot or avatar is no longer pruned as a media dump** ([details](./README.md#rule-f-media-dumps)). The media rule (F) now judges only repos holding at least 256 KiB of media, up from 64 KiB. `--apply` lifts the media blocks an earlier release made on repos under 512 KiB, unless an earlier `--apply` already lifted that repo once (`rad unblock <rid>` lifts it by hand), and the rule prunes again any that is still a dump.
+- **The README's cron recipe now runs daily, not weekly** ([details](./README.md#run-it-on-a-schedule)). A weekly run can fall days behind a seed whose disk fills fast.
 - **The output header marks the size (B) and stale (C) rules `idle` while there is no disk pressure.** It used to say `waiting`.
-- **A repo the size (B) or stale (C) rule prunes again after a lift now comes back each time one of its delegates pushes**, once free space has room for it. Such a repo used to stay blocked for good after its one lift. Every other rule still lifts a block at most once ([details](./README.md#blocks-the-tool-lifts-on-its-own)).
 
 ### Fixed
 
-- **`quarantine list` takes seconds on a quarantine of thousands of repos.** It took over a minute, so a caller with a timeout (storage-guard gives it 60 s) failed. It now exits 1 with `# ERROR cannot read the N repos` where it used to print an empty list.
-- **An unattended run waits up to two minutes for the lock** before it aborts with exit 5, so a cron run that starts while another tool briefly holds the lock is no longer lost. A run from a terminal still aborts at once.
+- **Under disk pressure, the size (B) and stale (C) rules no longer stay held back while the disk fills** ([details](./README.md#safety-and-recovery)). When either plans far more repos than in its past runs, an unattended run now prunes the biggest of them, up to the number it may prune without being held, and that number can rise over the next runs. A held rule used to stay held on every run.
+- **A seed on a small disk no longer prunes for space while it still has plenty** ([details](./README.md#disk-pressure)). On a 30 GB disk, pruning for space now starts when free space falls under 6 GB. It used to start under 20 GB free, two thirds of the disk. The warning that something else is filling the disk now fires once over 1 GB goes missing on a 30 GB disk. It used to take 10 GB.
+- **Lifting the blocks of repos an earlier release pruned for size (B) or staleness (C) no longer brings disk pressure straight back** ([details](./README.md#blocks-the-tool-lifts-on-its-own)). `--apply` now stops lifting them once free space would fall to `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above the point where pressure starts. It used to lift them right down to it, so the same repos were soon pruned again.
+- **A pruned repo whose block went missing is blocked again**, so the node stops fetching it. On a slow node a block could go missing right after the prune. The next `--apply` puts it back and logs a `# reblocked:` line.
+- **A scheduled `--apply` or `--block-peers` run is no longer lost when another tool briefly holds the lock.** A run with no terminal now waits up to two minutes for it (`LOCK_WAIT`) before it aborts with exit 5. A run from a terminal still aborts at once.
+- **`quarantine list` takes seconds on a quarantine of thousands of repos.** It used to take over a minute. When it cannot read the repos in the quarantine, it now exits 1 with `# ERROR cannot read the N repos` instead of printing an empty list.
+- **The output header shows pressure under 1% with one decimal place**, so a small pressure no longer reads as 0% while the size (B) and stale (C) rules are pruning.
 - **No more `tac: write error: Broken pipe` in the cron log** of a run that planned nothing.
-- **A pruned repo whose block went missing is blocked again.** On a stalled node, the `rad unseed` before a block could run after it and delete it, so the node fetched the repo again. The next `--apply` now puts the block back and logs a `# reblocked:` line.
-- **Under disk pressure, the size (B) and stale (C) rules are no longer held back for good.** When either plans far more repos than usual, an unattended run now prunes its biggest repos up to the limit and counts that run toward the rule's usual, so after several such runs its limit can rise. A held rule's run did not count, so its usual never rose and every pressured run held it again while the disk filled ([details](./README.md#safety-and-recovery)).
-- **The undo no longer lifts withdrawn size (B) or stale (C) blocks right down to the relaxed threshold.** Growing storage soon brought back disk pressure, and those rules pruned the same repos again. The lifts now stop `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above it.
-- **The output header no longer shows 0% pressure while the size (B) and stale (C) rules are already pruning.** Pressure under 1% shows one decimal place.
 
 ## [0.8.0] - 2026-10-05
 

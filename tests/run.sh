@@ -288,12 +288,21 @@ e_tree(){
 # The fixture costs about 700 git calls, so it is built once as a template and each section
 # restores a copy of it (a few MB, a reflink where the filesystem has them).
 build_fixture(){
-  [ -n "${ROOT:-}" ] || { ROOT=$(mktemp -d); _fixture_env
+  # An empty ROOT would put every fixture repo in the current dir: `git -C ""` there commits
+  # into whatever checkout the suite runs from
+  [ -n "${ROOT:-}" ] || { ROOT=$(mktemp -d) && [ -d "$ROOT" ] \
+                            || { echo "ABORT: cannot make a temp dir (TMPDIR=${TMPDIR:-unset})" >&2
+                                 exit 3; }
+                          # Before the build too, whose helpers run git in their own mktemp dirs
+                          cd "$ROOT" || exit 3
+                          _fixture_env
                           trap 'rm -rf "$ROOT" 2>/dev/null' EXIT ; }
   if [ -z "${TEMPLATE:-}" ]; then
     if [ "${RSP_FIXTURE_CACHE:-1}" = 0 ]; then
       _build_fixture
-      TEMPLATE=$(mktemp -d); cp -a --reflink=auto "$ROOT/." "$TEMPLATE/"
+      TEMPLATE=$(mktemp -d) && [ -d "$TEMPLATE" ] \
+        || { echo "ABORT: cannot make a temp dir (TMPDIR=${TMPDIR:-unset})" >&2; exit 3; }
+      cp -a --reflink=auto "$ROOT/." "$TEMPLATE/"
       trap 'rm -rf "$ROOT" "$TEMPLATE" 2>/dev/null' EXIT
     else
       TEMPLATE=$(cached_template) || exit 3         # kept between runs, so never deleted here
@@ -308,6 +317,9 @@ build_fixture(){
   fi
   mkdir -p "$ROOT"
   cp -a --reflink=auto "$TEMPLATE/." "$ROOT/"
+  # Tests run inside the fixture, so a helper whose mktemp failed and left `git -C ""` acts
+  # here and never on the checkout the suite was started from
+  cd "$ROOT" || { echo "ABORT: cannot enter the fixture at $ROOT" >&2; exit 3; }
 }
 
 # Building takes about 18s, most of what one section costs. The template is kept under
@@ -600,6 +612,15 @@ assert_isolated(){
 # run the real script against the fixture; echoes combined output
 # shellcheck disable=SC2120  # no caller passes flags today; they must still reach the script
 run(){ local out; out=$("$SCRIPT" "$@" 2>&1); printf '%s' "$out"; }
+# The script with $PARDONED in UNDO_PARDON, as a release may pardon a repo. SCRIPT=$REAL_SCRIPT
+# puts the real one back.
+REAL_SCRIPT=$SCRIPT
+pardon_script(){
+  sed "s/^UNDO_PARDON=\"\"\$/UNDO_PARDON=\"$PARDONED:999.0.0\"/" "$REAL_SCRIPT" > "$ROOT/pardoned"
+  chmod +x "$ROOT/pardoned"
+  grep -q "^UNDO_PARDON=\"$PARDONED:" "$ROOT/pardoned" || { echo "ABORT: cannot set UNDO_PARDON" >&2; exit 3; }
+  SCRIPT=$ROOT/pardoned
+}
 # One past applied run, as the ratchet reads it: an audit log and its history.log line.
 # $1 = which run (1-9, oldest first), then any of "reason:count" for what it pruned,
 # "held:<rule>" for a rule it held back, "rules:<letters>" for the rules it ran with.
@@ -2515,6 +2536,27 @@ pending=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_PCT=0 "$SCRIPT" 2>
   && ok "a copy still in the quarantine counts toward the target, so a second run prunes no more for it" \
   || no "rules B and C pruned again for space the quarantine is about to free"
 
+# --- the defaults on a small disk --- Every setting at its default, on a fake 30 GB disk with
+# 5.9 GB free. Pressure rises under 20% free (6 GB), and rules B and C stop 5% of the disk
+# higher, at 7.5 GB. zheavy, grown to 1.7 GB, covers the 1.6 GB short alone, so the stale
+# ztwoyr3 is left for later. With the relaxed threshold's floor at a fixed 20 GB they would
+# stop at 21.5 GB and prune both.
+build_fixture; assert_isolated
+fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "fake 29296875 23535156 5761719 81% /"' > "$fakedf/df"
+chmod +x "$fakedf/df"
+truncate -s 1700000000 "$STORAGE/zheavy/objects/pack/filler"   # sparse, so it takes no disk
+# The settings this file exports for other sections, one of which a whole run leaves set.
+out=$(env -u DISK_AWARE -u ABS_SIZE_FLOOR_MB -u MEDIA_MIN_BYTES -u RULES \
+        -u PARASITE_MIN_REPOS -u PARASITE_MIN_BYTES -u PARASITE_TEXT_MAX_BYTES \
+        PATH="$fakedf:$PATH" "$SCRIPT" 2>&1)
+{ has "$out" "zheavy" && ! has "$out" "ztwoyr3" \
+  && grep -q '^# The size (B) and stale (C) rules stop at 7.5 GB free' <<<"$out" \
+  && ! grep -q 'ABORT' <<<"$out"; } \
+  && ok "on a 30 GB disk at defaults, rules B and C stop at 7.5 GB free" \
+  || no "the defaults misread a 30 GB disk: $(grep -m1 '^# disk' <<<"$out")"
+
 # A caught-up seed has an empty plan every week, so the purge runs then too, or quarantined
 # disk never comes back.
 build_fixture; assert_isolated
@@ -3668,6 +3710,7 @@ build_fixture; assert_isolated
 DENYNID=z6MkgkW6TV5nSgbAraLxWj45jrnw7yRhK3bEgtaEpCVPKYkR
 PARDONED=z3przuV9nGYpx5hmgPG65miGhS68Q
 LIFTONE=z26kA476mDX7H1GWiUfCqTWPKLa6i
+pardon_script
 mkdir -p "$AUDIT_DIR"
 printf 'zundodeny\ndid:key:%s\n' "$DENYNID" > "$AUDIT_DIR/deny.txt"
 undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=0%' <<EOF
@@ -3687,7 +3730,7 @@ $(undo_row zundoprior 1048576 media-dump)
 # was-blocked: rad:zundoprior
 $(undo_row zjunk1 1048576 media-dump)
 EOF
-undo_log 20000301T000000Z '2026-03-01T00:00:00Z  version=0.8.0  pressure=0%' <<EOF
+undo_log 20000301T000000Z '2026-03-01T00:00:00Z  version=0.9.0  pressure=0%' <<EOF
 $(undo_row zundonew 1048576 media-dump)
 $(undo_row "$PARDONED" 104857600 media-dump)
 EOF
@@ -3806,6 +3849,7 @@ DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/de
   && ok "a repo whose block was lifted once is not lifted again" \
   || no "a block lifted once was lifted a second time"
 
+SCRIPT=$REAL_SCRIPT
 # A late `rad unseed` can delete the block a prune just made. --apply blocks such a repo again
 # (zmissbk), and leaves one a person seeded again (zreseeded), one the undo lifted (zfreedbk),
 # one in keep.txt (zkeptbk), and every repo in a dry run. A block that fails exits 1. A
@@ -4071,6 +4115,7 @@ lifted=$(grep -c $'^C\t' "$AUDIT_DIR/last-run/held.tsv")
 build_fixture; assert_isolated
 LIFTONE=z26kA476mDX7H1GWiUfCqTWPKLa6i
 PARDONED=z3przuV9nGYpx5hmgPG65miGhS68Q
+pardon_script
 undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=80%' <<EOF
 $(undo_row "$LIFTONE" 1500000000 stale)
 EOF
@@ -4091,6 +4136,7 @@ asstale=$(run)
     && grep -qE "^$PARDONED .* stale " <<<"$asstale"; } \
   && ok "a pardon spares its repo the media rule (F) and no other" \
   || no "a pardoned repo was pruned as media, or spared the stale rule (C)"
+SCRIPT=$REAL_SCRIPT
 
 # Every repo coming back takes room, so the size (B) and stale (C) lifts are weighed after all
 # the others, and against repos earlier runs lifted that the node has not fetched yet. The
@@ -4180,6 +4226,18 @@ if command -v shellcheck >/dev/null; then
 else
   skip "shellcheck (not installed)"
 fi
+
+# At the default media floor, a README and one screenshot (the shape of a real false positive,
+# 210 KB) is not a dump, and the smallest dump a real seed held (about 305 KB) still is.
+build_fixture; assert_isolated
+e_tree zmediaone 60 master "README.md:75" "shot.png:215000"
+small=$(env -u MEDIA_MIN_BYTES RULES=F "$SCRIPT" 2>&1)
+e_tree zmediaone 60 master "clip.mp4:310000"
+big=$(env -u MEDIA_MIN_BYTES RULES=F "$SCRIPT" 2>&1)
+{ ! has "$small" zmediaone && ! grep -q ABORT <<<"$small" \
+  && grep -qE "^zmediaone .*media-dump" <<<"$big"; } \
+  && ok "the default media floor spares a README and a screenshot, not a 305 KB dump" \
+  || no "the default media floor pruned the screenshot repo or spared the dump"
 
 # ---- end of sections -------------------------------------------------------
 summary

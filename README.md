@@ -34,14 +34,18 @@ Cloning ensures you're installing the unaltered script as signed by the repo's d
 Alternatively, fetch it over HTTPS and trust GitHub for the transfer:
 
 ```sh
-curl -LO https://github.com/maninak/radicle-seed-prune/releases/latest/download/rad-prune
-chmod +x rad-prune
-sudo mv rad-prune /usr/local/bin/
+curl -fLO https://github.com/maninak/radicle-seed-prune/releases/latest/download/rad-prune &&
+sudo install -m 755 rad-prune /usr/local/bin/rad-prune &&
+rm rad-prune
 ```
 
 ### NixOS
 
-The flake carries the package and a NixOS module with a timer. It uses the `rad` of `services.radicle`, and each run is a dry run until you set `apply`.
+The flake carries the package and a NixOS module with a daily timer. It uses the `rad` of `services.radicle`, and each run is a dry run until you set `apply` or `recommended`. `systemctl start rad-prune` runs it now, and `journalctl -u rad-prune` shows the plan.
+
+`recommended = true` is the setup we recommend once a few plans look right and name no peer or identity you would not block. It sets `apply`, blocks the peers and identities the rules name (`--block-peers --yes`), and prunes every repo of an identity the malware rule (H) names (`MALWARE_PRUNE=1`), which can include security research. Your own `apply = false` keeps it a dry run that blocks nothing, and your own value for a setting in `environment` wins.
+
+On a seed that has never pruned, the first applying run may stop at a runaway cap (exit 3) or hold back a rule that plans more than 20 repos (exit 4). Either way `rad-prune.service` shows as failed ([more](#safety-and-recovery)). Read the plan, set `extraArgs = [ "--force" ];` for one `systemctl start rad-prune`, then take it out again.
 
 ```nix
 {
@@ -55,8 +59,7 @@ The flake carries the package and a NixOS module with a timer. It uses the `rad`
         {
           services.rad-prune = {
             enable = true;
-            schedule = "Sun 04:17";
-            # apply = true;  # after reading a few plans in `journalctl -u rad-prune`
+            # recommended = true;  # once a few plans in `journalctl -u rad-prune` look right and block no one you would keep
           };
         }
       ];
@@ -125,7 +128,7 @@ The plan goes to stdout and everything else, progress included, to stderr, so `>
 | `1`  | Something went wrong, such as a missing command, a directory it cannot read or write, a repo it could not remove, or a block it could not make or lift. The run says what                                                           |
 | `2`  | Bad argument, or a setting with a bad value (the run names it)                                                                                                                                                                      |
 | `3`  | The plan tripped a runaway cap; nothing was pruned. Read it, then re-run with `--force`                                                                                                                                             |
-| `4`  | A rule planned far more than usual, so its repos were held back (under disk pressure, all but the size (B) or stale (C) rule's biggest, up to its limit); the other repos in the plan were pruned. Read it, then `--force`          |
+| `4`  | A rule planned far more than usual, so its repos were held back (under disk pressure, all but the size (B) or stale (C) rule's biggest, up to the number it may prune without being held); the other repos in the plan were pruned. Read it, then `--force`          |
 | `5`  | Refused to run: it could not read enough of the node, the disk, storage or `keep.txt` to trust what it would do, or another `--apply`, `--block-peers` or quarantine run holds the lock. The run says what, and nothing was touched |
 | `6`  | `check-mine` found a repo of yours that a seed running rad-prune would prune, or would list as possible malware                                                                                                                     |
 
@@ -226,7 +229,7 @@ By default, `junk-id`, `spam-batch`, `media-dump`, `media-ratio` and `media-batc
 
 ### Disk pressure
 
-The thresholds above are the **relaxed** values. As the disk fills, they tighten and the tool prunes more. They are at their loosest with 20% or 20 GB free, whichever is more (`PRESSURE_RELAX_PCT`, `PRESSURE_RELAX_GB`), and at their tightest with 10% or 2 GB free, whichever is less (`PRESSURE_CRIT_PCT`, `PRESSURE_CRIT_GB`). In between, the pressure the output header prints rises from 0% to 100%, and each threshold moves in a straight line toward its aggressive value:
+The thresholds above are the **relaxed** values. As the disk fills, they tighten and the tool prunes more. They are at their loosest with 20% or 20 GB free, whichever is more (`PRESSURE_RELAX_PCT`, `PRESSURE_RELAX_GB`). On a disk under 250 GiB, the 20 GB default shrinks in proportion (a 30 GB disk gets 2 GB), so there 20% decides. They are at their tightest with 10% or 2 GB free, whichever is less (`PRESSURE_CRIT_PCT`, `PRESSURE_CRIT_GB`). In between, the pressure the output header prints rises from 0% to 100%, and each threshold moves in a straight line toward its aggressive value:
 
 | knob                 | relaxed (0%)    | aggressive (100%)  |
 | -------------------- | --------------- | ------------------ |
@@ -242,7 +245,7 @@ The run's output header prints the live pressure and the effective thresholds. P
 
 Under pressure, the size (B) and stale (C) rules stop once free space would be back at the relaxed threshold plus `PRUNE_TARGET_MARGIN_PCT` (5% of the disk). On a 100 GB disk with 15 GB free, that is 25 GB (the 20 GB threshold plus 5 GB), so they prune their biggest repos until 10 GB is freed, and the rest are left for a later run. Repos the other rules prune and copies already in the quarantine count toward those 10 GB.
 
-rad-prune does not keep a new node with a default seeding policy of `allow` from filling a small disk. It skips every repo written to in the last `FRESH_GUARD_DAYS` (2), which on a new node is every repo, and a weekly cron may not run before the disk fills. On a disk too small for the whole network, set the default seeding policy to `block` and seed the repos the node should hold with `rad seed <rid>`.
+rad-prune does not keep a new node with a default seeding policy of `allow` from filling a small disk. It skips every repo written to in the last `FRESH_GUARD_DAYS` (2), which on a new node is every repo, so the disk can fill before a run can prune anything. On a disk too small for the whole network, set the default seeding policy to `block` and seed the repos the node should hold with `rad seed <rid>`.
 
 ## Safety and recovery
 
@@ -310,7 +313,7 @@ awk -F'\t' '!/^#/ && $1 !~ /^blocked-/ {print "rad:"$1}' \
 
 Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts a block rad-prune made when any of these holds:
 
-- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). For the size (B) and stale (C) rules, that holds only while there is no disk pressure. A deleted repo bigger than the size limit that release set for the verdict stays blocked.
+- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). For the size (B) and stale (C) rules, that holds only while free space would stay `PRUNE_TARGET_MARGIN_PCT` above the point where pressure starts once the repo is back. A deleted repo bigger than the size limit that release set for the verdict stays blocked.
 - One of the repo's delegates announced new refs for it after it was pruned for inactivity (`junk-name`, `junk-id`, `size-outlier`, `stale`). If the audit log of the run that last pruned the repo recorded no delegates for it, any node announcing refs of its own counts. A node `deny.txt` names never counts. Needs `sqlite3`. This node forgets announcements after two weeks by default, so a run more than two weeks after the one before can miss some.
 - The verdict that pruned the repo is a known mistake (`UNDO_PARDON` or `UNDO_LIFT` in the script).
 - The repo is still in the quarantine and is in `keep.txt`. rad-prune also seeds it again, and this lift does not count against `UNDO_MAX_COUNT` or `UNDO_MAX_GB`.
@@ -367,7 +370,7 @@ Every setting is an environment variable. Defaults shown.
 | D    | `SPAM_REQUIRE_ID`     | `1`       | Demand a random id in at least one name (`0` is looser)                  |
 | D    | `SPAM_STALE_DAYS`     | `7`       | Age since creation                                                      |
 | D    | `SPAM_MIN_SEEDS`      | `0`       | Other seeds required; `0` may prune the last copy we know of            |
-| F    | `MEDIA_MIN_BYTES`     | `65536`   | Media bytes below which a repo is not worth judging                     |
+| F    | `MEDIA_MIN_BYTES`     | `262144`  | Media bytes below which a repo is not worth judging                     |
 | F    | `MEDIA_TEXT_MAX_BYTES`| `2048`    | Everything that is not media, added up, must stay under this            |
 | F    | `MEDIA_STALE_DAYS`    | `7`       | Age since creation                                                      |
 | F    | `MEDIA_MIN_SEEDS`     | `0`       | Other seeds required; `0` may prune the last copy we know of            |
@@ -415,7 +418,7 @@ Every setting is an environment variable. Defaults shown.
 | `CACHE_DIR`          | `$AUDIT_DIR/cache` | Where that reading is kept                                      |
 | `PLAN_COLLAPSE_ROWS` | `20`    | When the plan holds at least this many `spam-batch` (or `media-batch`) repos, it shows them as one line |
 | `PLAN_FULL`          | `0`     | `1` lists every plan row and every evidence table entry, untruncated       |
-| `LOCK_WAIT`          | `120`   | Seconds a run with no terminal waits for another run's lock before it aborts with exit 5; `0` aborts at once |
+| `LOCK_WAIT`          | `120`   | Seconds an `--apply` or `--block-peers` run with no terminal waits for another run's lock before it aborts with exit 5; `0` aborts at once |
 | `NEAR_PCT`           | `20`    | A row's `NEAR` column names any threshold it cleared by less than this share of the threshold; `0` marks nothing |
 | `PROGRESS_SECS`      | `60`    | Seconds between progress lines when the output is not a terminal (cron, a log file); `0` turns off all progress reporting |
 
@@ -424,7 +427,7 @@ Every setting is an environment variable. Defaults shown.
 | Variable                                   | Default     | Meaning                                          |
 | ------------------------------------------ | ----------- | ------------------------------------------------ |
 | `DISK_AWARE`                               | `1`         | `0` turns off [disk pressure](#disk-pressure) and every check of free space: thresholds keep their relaxed values as the disk fills, and the size (B) and stale (C) rules prune at any free space |
-| `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above this much free: no pressure          |
+| `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above `max()` of these free: no pressure. The GB default is smaller on a disk under 250 GiB ([more](#disk-pressure)) |
 | `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At/below `min()` of these: full pressure         |
 | `PRUNE_TARGET_MARGIN_PCT`                  | `5`         | How far above the relaxed threshold, in percent of the disk, the size (B) and stale (C) rules free space under pressure before they stop |
 | `*_AGG`, e.g. `STALE_YEARS_DAYS_AGG`       | per knob    | Full-pressure endpoint for each knob that scales (defaults in the script, next to the knob) |
@@ -436,16 +439,16 @@ ABS_SIZE_FLOOR_MB=1000 STALE_YEARS_DAYS=99999 rad prune
 
 ## Run it on a schedule
 
-After a reviewed first run, a weekly cron keeps the seed trimmed. Leaving out `--force` keeps both safety stops on: the runaway caps, and the hold on a rule that plans far more repos than usual.
+After a reviewed first run, a daily cron keeps the seed trimmed. Weekly is too slow for a seed whose disk fills fast. Leaving out `--force` keeps both safety stops on: the runaway caps, and the hold on a rule that plans far more repos than usual.
 
 On NixOS, the module's timer does this instead (see NixOS above).
 
 Cron runs with a minimal environment, so `HOME` and `PATH` have to be spelled out. Substitute the user your node runs as:
 
 ```cron
-# /etc/cron.d/rad-prune  Sundays 04:17
+# /etc/cron.d/rad-prune  daily at 04:17
 SHELL=/bin/sh
-17 4 * * 0 radicle HOME=/home/radicle PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/rad-prune --apply >> /home/radicle/.radicle/prune-audit/cron.log 2>&1
+17 4 * * * radicle HOME=/home/radicle PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/rad-prune --apply >> /home/radicle/.radicle/prune-audit/cron.log 2>&1
 ```
 
 Point `RAD_HOME` at the node's home instead if it does not live at `$HOME/.radicle`.
@@ -500,7 +503,7 @@ The spam-batch rule (D) reads digit runs and random hex ids (6 or more hex chara
 
 A **media dump** is a repo of video, images or audio with no project around it. Once a repo is older than `MEDIA_STALE_DAYS` (7d, since creation), the media rule (F) prunes it when it matches one of these verdicts:
 
-- `media-dump`: at least `MEDIA_MIN_BYTES` (64 KiB) of media, under `MEDIA_TEXT_MAX_BYTES` (2048 bytes) of anything else, and no source or build file (a `Makefile`, `Cargo.toml`, `package.json` and the like);
+- `media-dump`: at least `MEDIA_MIN_BYTES` (256 KiB) of media, under `MEDIA_TEXT_MAX_BYTES` (2048 bytes) of anything else, and no source or build file (a `Makefile`, `Cargo.toml`, `package.json` and the like);
 - `media-ratio`: at least `MEDIA_RATIO_MIN_BYTES` (6 MiB) of images, video and audio at the tips of its branches and tags, with no other file there but at most one README, under 0.1% of that size in anything else, no archive, and no source or build file;
 - `media-batch`: at least `MEDIA_MIN_BYTES` of media in files that `MEDIA_MIN_BATCH` (5) or more repos here hold byte for byte, and that this repo was not the first to hold. This repo and each repo counted toward those 5 must hold under `MEDIA_TEXT_CEIL_BYTES` (64 KiB) of anything but media, and this repo must have no build file.
 

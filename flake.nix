@@ -82,15 +82,15 @@
         system:
         let
           pkgs = pkgsFor system;
-          eval = nixpkgs.lib.nixosSystem {
+          # A host with the module, plus the rad-prune settings each check adds
+          evalWith = settings: nixpkgs.lib.nixosSystem {
             inherit system;
             modules = [
               self.nixosModules.default
               {
                 boot.isContainer = true;
                 system.stateVersion = "25.11";
-                services.rad-prune = {
-                  enable = true;
+                services.rad-prune = settings // {
                   radPackage = pkgs.hello; # any package with a bin/, as no unit runs here
                 };
                 services.radicle = {
@@ -113,7 +113,6 @@
             patchShebangs rad-prune tests
             # The builder ignores SIGPIPE, and a git that is not killed by a closed pipe fails
             # instead, which rad-prune reads as a torn listing
-            grep '^SigIgn' /proc/self/status
             env --default-signal=PIPE bash tests/run.sh
             touch $out
           '';
@@ -130,7 +129,7 @@
           # The module evaluates, and its unit runs a dry run unless told to apply
           module = pkgs.runCommand "rad-prune-module" { } ''
             unit=${pkgs.writeText "rad-prune.service" (
-              builtins.unsafeDiscardStringContext eval.config.systemd.units."rad-prune.service".text
+              builtins.unsafeDiscardStringContext (evalWith { enable = true; }).config.systemd.units."rad-prune.service".text
             )}
             if ! grep -q 'config.json' $unit; then
               echo "the unit does not see the node's config.json" >&2; exit 1
@@ -138,6 +137,26 @@
             if grep -q -- '--apply' $unit; then echo "the default unit applies" >&2; exit 1; fi
             if ! grep -q 'IgnoreSIGPIPE=false' $unit; then
               echo "the unit ignores SIGPIPE, so closed pipes read as torn listings" >&2; exit 1
+            fi
+            rec=${pkgs.writeText "rad-prune-recommended.service" (
+              builtins.unsafeDiscardStringContext
+                # recommended alone, as it must turn the service on by itself
+                (evalWith { recommended = true; }).config.systemd.units."rad-prune.service".text
+            )}
+            for want in --apply --block-peers --yes MALWARE_PRUNE=1; do
+              grep -q -- "$want" $rec || { echo "recommended leaves out $want" >&2; exit 1; }
+            done
+            # The user's own values beat the recommended defaults, and a dry run blocks nothing
+            dry=${pkgs.writeText "rad-prune-recommended-dry.service" (
+              builtins.unsafeDiscardStringContext
+                (evalWith {
+                  recommended = true;
+                  apply = false;
+                  environment.MALWARE_PRUNE = "0";
+                }).config.systemd.units."rad-prune.service".text
+            )}
+            if grep -q -e --apply -e --block-peers $dry || ! grep -q MALWARE_PRUNE=0 $dry; then
+              echo "recommended overrides the user's apply or settings" >&2; exit 1
             fi
             touch $out
           '';
@@ -194,6 +213,13 @@
               description = "The node's Radicle home (RAD_HOME), holding `storage` and `node`.";
             };
 
+            recommended = lib.mkEnableOption (
+              "the recommended setup (sets `enable` and `apply`, adds `--block-peers --yes`, and sets "
+              + "`MALWARE_PRUNE=1`, which can prune security research). `apply = false` keeps it a "
+              + "dry run that blocks nothing. Turn it on once a few plans in `journalctl -u rad-prune` "
+              + "look right and name no peer or identity you would not block"
+            );
+
             apply = lib.mkOption {
               type = lib.types.bool;
               default = false;
@@ -207,7 +233,8 @@
 
             schedule = lib.mkOption {
               type = lib.types.str;
-              default = "weekly";
+              # Daily, as a disk can fill faster than a weekly run frees it
+              default = "daily";
               example = "Sun 04:17";
               description = "When to run, as a systemd calendar event.";
             };
@@ -228,50 +255,66 @@
             };
           };
 
-          config = lib.mkIf cfg.enable {
-            systemd.services.rad-prune = {
-              description = "Prune the Radicle seed's storage";
-              after = [ "radicle-node.service" ];
-              environment = cfg.environment // {
-                RAD = "${cfg.radPackage}/bin/rad";
-                RAD_HOME = toString cfg.radHome;
-                HOME = toString cfg.radHome;
+          config = lib.mkMerge [
+            (lib.mkIf cfg.recommended {
+              services.rad-prune = {
+                enable = lib.mkDefault true;
+                apply = lib.mkDefault true;
+                environment.MALWARE_PRUNE = lib.mkDefault "1";
               };
-              serviceConfig = {
-                Type = "oneshot";
-                User = cfg.user;
-                ExecStart = utils.escapeSystemdExecArgs (
-                  [ (lib.getExe cfg.package) ] ++ lib.optional cfg.apply "--apply" ++ cfg.extraArgs
-                );
-                # Below the node, so a long scan does not slow serving
-                Nice = 10;
-                IOSchedulingClass = "idle";
-                # systemd ignores SIGPIPE by default. A git that is not killed by a closed pipe
-                # fails instead, which rad-prune reads as a torn listing, so it skips the repo.
-                IgnoreSIGPIPE = false;
-                NoNewPrivileges = true;
-                PrivateTmp = true;
-                ProtectSystem = "strict";
-                # A home under /home stays reachable through tmpfs plus a bind
-                ProtectHome = if underHome then "tmpfs" else true;
-                BindPaths = lib.optional underHome (toString cfg.radHome);
-                ReadWritePaths = [ (toString cfg.radHome) ];
-                # services.radicle mounts config.json and the public key into the node's own
-                # namespace only, so without the same binds `rad` here cannot read the profile
-                BindReadOnlyPaths = lib.mkIf config.services.radicle.enable
-                  config.systemd.services.radicle-node.serviceConfig.BindReadOnlyPaths;
+            })
+            (lib.mkIf cfg.enable {
+              systemd.services.rad-prune = {
+                description = "Prune the Radicle seed's storage";
+                after = [ "radicle-node.service" ];
+                environment = cfg.environment // {
+                  RAD = "${cfg.radPackage}/bin/rad";
+                  RAD_HOME = toString cfg.radHome;
+                  HOME = toString cfg.radHome;
+                };
+                serviceConfig = {
+                  Type = "oneshot";
+                  User = cfg.user;
+                  ExecStart = utils.escapeSystemdExecArgs (
+                    [ (lib.getExe cfg.package) ]
+                    ++ lib.optional cfg.apply "--apply"
+                    # Only with apply, since --block-peers --yes blocks even in a dry run
+                    ++ lib.optionals (cfg.recommended && cfg.apply) [
+                      "--block-peers"
+                      "--yes"
+                    ]
+                    ++ cfg.extraArgs
+                  );
+                  # Below the node, so a long scan does not slow serving
+                  Nice = 10;
+                  IOSchedulingClass = "idle";
+                  # systemd ignores SIGPIPE by default. A git that is not killed by a closed pipe
+                  # fails instead, which rad-prune reads as a torn listing, so it skips the repo.
+                  IgnoreSIGPIPE = false;
+                  NoNewPrivileges = true;
+                  PrivateTmp = true;
+                  ProtectSystem = "strict";
+                  # A home under /home stays reachable through tmpfs plus a bind
+                  ProtectHome = if underHome then "tmpfs" else true;
+                  BindPaths = lib.optional underHome (toString cfg.radHome);
+                  ReadWritePaths = [ (toString cfg.radHome) ];
+                  # services.radicle mounts config.json and the public key into the node's own
+                  # namespace only, so without the same binds `rad` here cannot read the profile
+                  BindReadOnlyPaths = lib.mkIf config.services.radicle.enable
+                    config.systemd.services.radicle-node.serviceConfig.BindReadOnlyPaths;
+                };
               };
-            };
 
-            systemd.timers.rad-prune = {
-              wantedBy = [ "timers.target" ];
-              timerConfig = {
-                OnCalendar = cfg.schedule;
-                Persistent = true;
-                RandomizedDelaySec = "30m";
+              systemd.timers.rad-prune = {
+                wantedBy = [ "timers.target" ];
+                timerConfig = {
+                  OnCalendar = cfg.schedule;
+                  Persistent = true;
+                  RandomizedDelaySec = "30m";
+                };
               };
-            };
-          };
+            })
+          ];
         };
 
       formatter = forEach (system: (pkgsFor system).nixfmt);

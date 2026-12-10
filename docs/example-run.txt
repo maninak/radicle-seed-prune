@@ -6,7 +6,7 @@ $ rad prune
 #        B size          >500MiB & >=P95  >90d  seeds>=3                 idle: no disk pressure
 #        C stale         >730d  seeds>=3                                 idle: no disk pressure
 #        D spam-batch    batch>=5  same desc>=80%  >7d  seeds>=0
-#        F media         >7d  seeds>=0  dump: >=64KiB, other<2KiB  ratio: >=6MiB, other<1/1000 of media  batch: >=5 repos, other<64KiB
+#        F media         >7d  seeds>=0  dump: >=256KiB, other<2KiB  ratio: >=6MiB, other<1/1000 of media  batch: >=5 repos, other<64KiB
 #        G parasite-peer >=10 repos  >=1MiB media  other<16KiB           reports only; --block-peers asks per peer
 #        H malware       identity: words>=3 in >=2 & >=50% of its repos  reports only; MALWARE_PRUNE=1 prunes an identity's repos
 # spared 9 pinned, 6 private, 0 own, 0 in keep.txt
