@@ -49,7 +49,7 @@ On a seed that has never pruned, the first applying run may stop at a runaway ca
 
 ```nix
 {
-  inputs.rad-prune.url = "github:maninak/radicle-seed-prune";
+  inputs.rad-prune.url = "github:maninak/radicle-seed-prune/v0.9.0"; # a release tag. Change it to upgrade
 
   outputs = { nixpkgs, rad-prune, ... }: {
     nixosConfigurations.seed = nixpkgs.lib.nixosSystem {
@@ -68,7 +68,7 @@ On a seed that has never pruned, the first applying run may stop at a runaway ca
 }
 ```
 
-`user` and `radHome` default to `radicle` and `/var/lib/radicle`, as `services.radicle` sets them up. Settings go in `services.rad-prune.environment`, for example `services.rad-prune.environment.RULES = "BC";`. Commands run by hand as `radicle` need the node's mount namespace for its `config.json`, as nixpkgs' `rad-system` wrapper does for `rad`. Without NixOS, `nix run github:maninak/radicle-seed-prune` runs it with the `rad` on your `PATH`.
+`user` and `radHome` default to `radicle` and `/var/lib/radicle`, as `services.radicle` sets them up. Settings go in `services.rad-prune.environment`, for example `services.rad-prune.environment.RULES = "BC";`. Commands run by hand as `radicle` need the node's mount namespace for its `config.json`, as nixpkgs' `rad-system` wrapper does for `rad`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.9.0` runs it with the `rad` on your `PATH`.
 
 ### Requirements
 

@@ -16,7 +16,7 @@
 <rect class="bar" y="20" width="1259" height="8"/>
 <circle cx="18" cy="14" r="5" fill="#ef6b5f"/><circle cx="36" cy="14" r="5" fill="#f5bd4f"/><circle cx="54" cy="14" r="5" fill="#61c454"/>
 <text x="18" y="54" xml:space="preserve">$ rad prune</text>
-<text x="18" y="73" xml:space="preserve"><tspan class="d">#</tspan> <tspan class="w b">rad-prune 0.8.0</tspan>  <tspan class="g b">DRY RUN</tspan>  <tspan class="d">2026-10-04 04:16:49 UTC</tspan></text>
+<text x="18" y="73" xml:space="preserve"><tspan class="d">#</tspan> <tspan class="w b">rad-prune 0.9.0</tspan>  <tspan class="g b">DRY RUN</tspan>  <tspan class="d">2026-12-10 04:16:49 UTC</tspan></text>
 <text x="18" y="92" xml:space="preserve"><tspan class="d"># home   </tspan>/var/lib/radicle   audit /var/lib/radicle/prune-audit</text>
 <text x="18" y="111" xml:space="preserve"><tspan class="d"># disk   </tspan>125.5 GB free (46.5%)   pressure 0% (rises under 54 GB free, full at 2 GB)</text>
 <text x="18" y="130" xml:space="preserve"><tspan class="d"># rules  </tspan>A junk-name     &gt;30d  seeds&gt;=1  spares imports: history starts &gt;14d before rad init  random-id names: seeds&gt;=0</text>

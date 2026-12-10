@@ -4239,5 +4239,18 @@ big=$(env -u MEDIA_MIN_BYTES RULES=F "$SCRIPT" 2>&1)
   && ok "the default media floor spares a README and a screenshot, not a 305 KB dump" \
   || no "the default media floor pruned the screenshot repo or spared the dump"
 
+# Each place that names the release moves with VERSION: the README's flake pins, the
+# changelog's newest heading and the example run's header.
+ver=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$SCRIPT")
+pins=$(grep -o 'radicle-seed-prune/v[0-9][0-9.]*' "$HERE/../README.md" | sort -u)
+[ -n "$ver" ] && [ "$pins" = "radicle-seed-prune/v$ver" ] \
+  && ok "the README's flake pins name this version ($ver)" \
+  || no "the README's flake pins ($(echo $pins)) do not name VERSION $ver"
+# An [Unreleased] heading collects the next release's entries while VERSION names the last one.
+[ "$(sed -n 's/^## \[\([^]]*\)\].*/\1/p' "$HERE/../CHANGELOG.md" | grep -vx Unreleased | head -1)" = "$ver" ] \
+  && grep -q "^# rad-prune $ver " "$HERE/../docs/example-run.txt" \
+  && ok "the changelog's newest heading and the example run name this version" \
+  || no "the changelog's newest heading or docs/example-run.txt does not name VERSION $ver"
+
 # ---- end of sections -------------------------------------------------------
 summary
