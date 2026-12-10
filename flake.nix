@@ -82,17 +82,14 @@
         system:
         let
           pkgs = pkgsFor system;
-          # A host with the module, plus the rad-prune settings each check adds
-          evalWith = settings: nixpkgs.lib.nixosSystem {
+          # A host with the module, plus the rad-prune settings each check adds at `path`
+          evalAt = path: settings: nixpkgs.lib.nixosSystem {
             inherit system;
             modules = [
               self.nixosModules.default
               {
                 boot.isContainer = true;
                 system.stateVersion = "25.11";
-                services.rad-prune = settings // {
-                  radPackage = pkgs.hello; # any package with a bin/, as no unit runs here
-                };
                 services.radicle = {
                   enable = true;
                   package = pkgs.hello;
@@ -100,8 +97,12 @@
                   publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA2nqY0bDrm8D10ytGTdh6U5pZxu9lkMf5MmFSqGkmbt";
                 };
               }
+              (lib.setAttrByPath path (settings // {
+                radPackage = pkgs.hello; # any package with a bin/, as no unit runs here
+              }))
             ];
           };
+          evalWith = evalAt [ "services" "radicle" "prune" ];
         in
         {
           inherit (self.packages.${system}) rad-prune;
@@ -158,6 +159,15 @@
             if grep -q -e --apply -e --block-peers $dry || ! grep -q MALWARE_PRUNE=0 $dry; then
               echo "recommended overrides the user's apply or settings" >&2; exit 1
             fi
+            # The 0.9.0 path still configures the unit. Remove with the rename in the module.
+            old=${pkgs.writeText "rad-prune-old-path.service" (
+              builtins.unsafeDiscardStringContext
+                (evalAt [ "services" "rad-prune" ] { enable = true; apply = true; }).config.systemd.units."rad-prune.service".text
+            )}
+            grep -q -- --apply $old || { echo "services.rad-prune no longer reaches the unit" >&2; exit 1; }
+            ${lib.optionalString (!lib.any (lib.hasInfix "services.rad-prune.enable") (evalAt [ "services" "rad-prune" ] { enable = true; }).config.warnings) ''
+              echo "services.rad-prune no longer warns to move" >&2; exit 1
+            ''}
             touch $out
           '';
         }
@@ -172,7 +182,7 @@
           ...
         }:
         let
-          cfg = config.services.rad-prune;
+          cfg = config.services.radicle.prune;
           underHome = lib.any (p: lib.hasPrefix p (toString cfg.radHome)) [
             "/home/"
             "/root/"
@@ -180,7 +190,28 @@
           ];
         in
         {
-          options.services.rad-prune = {
+          # @deprecated: 0.9.0 shipped the module as services.rad-prune. Remove in the first
+          # release after 2027-03-10, as a user pinned to an old tag has had three months to move.
+          # One rename per option, because renaming the whole set declares the old path as an
+          # empty submodule, which rejects every option set under it.
+          imports =
+            map
+              (name: lib.mkRenamedOptionModule [ "services" "rad-prune" name ] [ "services" "radicle" "prune" name ])
+              [
+                "enable"
+                "package"
+                "radPackage"
+                "user"
+                "radHome"
+                "recommended"
+                "apply"
+                "schedule"
+                "extraArgs"
+                "environment"
+              ];
+
+          # Beside nixpkgs' own services.radicle.{ci,httpd,node}
+          options.services.radicle.prune = {
             enable = lib.mkEnableOption "a scheduled rad-prune run, a dry run unless `apply` is set";
 
             package = lib.mkOption {
@@ -196,7 +227,7 @@
                 if config.services.radicle.enable then
                   config.services.radicle.package
                 else
-                  throw "services.rad-prune.radPackage: set it to the package whose bin/rad your node uses";
+                  throw "services.radicle.prune.radPackage: set it to the package whose bin/rad your node uses";
               defaultText = lib.literalExpression "config.services.radicle.package";
               description = "The package whose `bin/rad` talks to the node, the same one the node runs.";
             };
@@ -257,7 +288,7 @@
 
           config = lib.mkMerge [
             (lib.mkIf cfg.recommended {
-              services.rad-prune = {
+              services.radicle.prune = {
                 enable = lib.mkDefault true;
                 apply = lib.mkDefault true;
                 environment.MALWARE_PRUNE = lib.mkDefault "1";

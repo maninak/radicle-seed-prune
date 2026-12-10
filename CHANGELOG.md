@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The NixOS module moved to `services.radicle.prune`**, beside nixpkgs' own `services.radicle.{ci,httpd,node}` ([details](./README.md#nixos)). `services.rad-prune` still works, with a warning to move, and goes away in a release after 2027-03-10. Thanks to Lorenz Leutgeb for the suggestion.
+
 ## [0.9.0] - 2026-12-10
 
 ### Added

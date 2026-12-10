@@ -53,7 +53,7 @@ A NixOS module with a daily timer, using the `rad` of `services.radicle`. Each r
       modules = [
         rad-prune.nixosModules.default
         {
-          services.rad-prune = {
+          services.radicle.prune = {
             enable = true;
             # recommended = true;  # once a few plans in `journalctl -u rad-prune` look right and block no one you would keep
           };
@@ -64,7 +64,7 @@ A NixOS module with a daily timer, using the `rad` of `services.radicle`. Each r
 }
 ```
 
-Settings go in `services.rad-prune.environment`, for example `RULES = "BC";`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.9.0` runs it with the `rad` on your `PATH`.
+Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.9.0` runs it with the `rad` on your `PATH`.
 
 ### Requirements
 
