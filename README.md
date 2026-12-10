@@ -41,11 +41,7 @@ rm rad-prune
 
 ### NixOS
 
-The flake carries the package and a NixOS module with a daily timer. It uses the `rad` of `services.radicle`, and each run is a dry run until you set `apply` or `recommended`. `systemctl start rad-prune` runs it now, and `journalctl -u rad-prune` shows the plan.
-
-`recommended = true` is the setup we recommend once a few plans look right and name no peer or identity you would not block. It sets `apply`, blocks the peers and identities the rules name (`--block-peers --yes`), and prunes every repo of an identity the malware rule (H) names (`MALWARE_PRUNE=1`), which can include security research. Your own `apply = false` keeps it a dry run that blocks nothing, and your own value for a setting in `environment` wins.
-
-On a seed that has never pruned, the first applying run may stop at a runaway cap (exit 3) or hold back a rule that plans more than 20 repos (exit 4). Either way `rad-prune.service` shows as failed ([more](#safety-and-recovery)). Read the plan, set `extraArgs = [ "--force" ];` for one `systemctl start rad-prune`, then take it out again.
+A NixOS module with a daily timer, using the `rad` of `services.radicle`. Each run is a dry run until you set `apply` or `recommended`, and `journalctl -u rad-prune` shows the plan.
 
 ```nix
 {
@@ -68,7 +64,7 @@ On a seed that has never pruned, the first applying run may stop at a runaway ca
 }
 ```
 
-`user` and `radHome` default to `radicle` and `/var/lib/radicle`, as `services.radicle` sets them up. Settings go in `services.rad-prune.environment`, for example `services.rad-prune.environment.RULES = "BC";`. Commands run by hand as `radicle` need the node's mount namespace for its `config.json`, as nixpkgs' `rad-system` wrapper does for `rad`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.9.0` runs it with the `rad` on your `PATH`.
+Settings go in `services.rad-prune.environment`, for example `RULES = "BC";`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.9.0` runs it with the `rad` on your `PATH`.
 
 ### Requirements
 
@@ -128,7 +124,7 @@ The plan goes to stdout and everything else, progress included, to stderr, so `>
 | `1`  | Something went wrong, such as a missing command, a directory it cannot read or write, a repo it could not remove, or a block it could not make or lift. The run says what                                                           |
 | `2`  | Bad argument, or a setting with a bad value (the run names it)                                                                                                                                                                      |
 | `3`  | The plan tripped a runaway cap; nothing was pruned. Read it, then re-run with `--force`                                                                                                                                             |
-| `4`  | A rule planned far more than usual, so its repos were held back (under disk pressure, all but the size (B) or stale (C) rule's biggest, up to the number it may prune without being held); the other repos in the plan were pruned. Read it, then `--force`          |
+| `4`  | A rule planned far more repos than usual, so the run skipped them and pruned the rest. Read the plan, then `--force` ([more](#safety-and-recovery)) |
 | `5`  | Refused to run: it could not read enough of the node, the disk, storage or `keep.txt` to trust what it would do, or another `--apply`, `--block-peers` or quarantine run holds the lock. The run says what, and nothing was touched |
 | `6`  | `check-mine` found a repo of yours that a seed running rad-prune would prune, or would list as possible malware                                                                                                                     |
 
@@ -169,7 +165,7 @@ did:key:z6Mk<nid>   # an identity: blocked, and every repo it is a delegate of i
 
 `--apply` prunes and blocks every repo and identity listed, regardless of age, size, seed count or an unfinished fetch. An identity's patches and comments in repos it is not a delegate of get none of those repos pruned. An identity that is a delegate of a pinned, private, kept or your own repo is not blocked. Denied repos do not count toward the runaway caps or the hold-back, but a run the caps stop neither prunes nor blocks any of them.
 
-Removing a line is not enough to undo its blocks. For a repo, also run `rad unseed <rid>` and then `rad seed <rid>`. For an identity, also run `rad unfollow <nid>`.
+Removing a line does not undo its blocks. Run `rad unseed <rid>` or `rad unfollow <nid>`.
 
 #### Copies of denied files
 
@@ -243,9 +239,7 @@ The thresholds above are the **relaxed** values. As the disk fills, they tighten
 
 The run's output header prints the live pressure and the effective thresholds. Pressure is read once, at the start of a run, and counts the quarantine copies that run will purge as free.
 
-Under pressure, the size (B) and stale (C) rules stop once free space would be back at the relaxed threshold plus `PRUNE_TARGET_MARGIN_PCT` (5% of the disk). On a 100 GB disk with 15 GB free, that is 25 GB (the 20 GB threshold plus 5 GB), so they prune their biggest repos until 10 GB is freed, and the rest are left for a later run. Repos the other rules prune and copies already in the quarantine count toward those 10 GB.
-
-rad-prune does not keep a new node with a default seeding policy of `allow` from filling a small disk. It skips every repo written to in the last `FRESH_GUARD_DAYS` (2), which on a new node is every repo, so the disk can fill before a run can prune anything. On a disk too small for the whole network, set the default seeding policy to `block` and seed the repos the node should hold with `rad seed <rid>`.
+Under pressure, the size (B) and stale (C) rules prune their biggest repos first and stop once free space would be `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above the relaxed threshold.
 
 ## Safety and recovery
 
@@ -253,7 +247,7 @@ rad-prune does not keep a new node with a default seeding policy of `allow` from
 - **Quarantine instead of deletion.** A pruned repo stays on disk for `QUARANTINE_DAYS` (7) and is restorable with one command ([details](#quarantine)).
 - **Minimum seed counts** keep the last copy we know of, [except where a verdict's floor is 0](#verdicts-that-may-delete-the-last-copy-we-know-of).
 - **Runaway caps** (`MAX_PRUNE_COUNT`, `MAX_PRUNE_GB`) abort a plan whose rules picked more than either cap. Only `--force` or a `y` at the prompt gets past them, so an unattended run stops even with `--yes`.
-- **A rule that suddenly plans far more repos than usual is held back.** An unattended run holds back a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. Its repos stay in storage, the other rules go ahead, and the run exits 4. Under disk pressure, a held size (B) or stale (C) rule still prunes its biggest repos, up to that limit, and the run counts toward its median, so after several such runs its limit can rise. A dry run shows what would be held, and `--force` or a `y` at the prompt gets past it. The spam-batch (D) and media (F) rules usually prune nothing, so a sudden batch of more than 20 repos from one of them waits for `--force` or a `y`.
+- **A rule that suddenly plans far more repos than usual is skipped.** An unattended run skips the repos of a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. The other rules go ahead, and the run exits 4. Under disk pressure, the size (B) and stale (C) rules still prune their biggest repos up to that limit, which raises the limit over several runs. A dry run shows what would be skipped, and `--force` or a `y` at the prompt gets past it. The spam-batch (D) and media (F) rules usually prune nothing, so a sudden batch of more than 20 repos from one of them is skipped until `--force` or a `y`.
 - **Freshness guard** skips any repo whose storage directory was written within `FRESH_GUARD_DAYS` (2), which is what a fetch still arriving looks like.
 - **Blind scans abort.** When more than `MAX_SCAN_FAIL_PCT` (10%) of the repos in storage cannot be read, the run stops with exit 5 instead of printing a small plan.
 - **The tool lifts only blocks it made**, at most once per repo, except a repo pruned by the size (B) or stale (C) rule, which may come back on a push from its delegates ([more](#blocks-the-tool-lifts-on-its-own)).
@@ -313,7 +307,7 @@ awk -F'\t' '!/^#/ && $1 !~ /^blocked-/ {print "rad:"$1}' \
 
 Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts a block rad-prune made when any of these holds:
 
-- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). For the size (B) and stale (C) rules, that holds only while free space would stay `PRUNE_TARGET_MARGIN_PCT` above the point where pressure starts once the repo is back. A deleted repo bigger than the size limit that release set for the verdict stays blocked.
+- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). For the size (B) and stale (C) rules, only once there is room for the repo ([more](#disk-pressure)). A deleted repo bigger than the size limit that release set for the verdict stays blocked.
 - One of the repo's delegates announced new refs for it after it was pruned for inactivity (`junk-name`, `junk-id`, `size-outlier`, `stale`). If the audit log of the run that last pruned the repo recorded no delegates for it, any node announcing refs of its own counts. A node `deny.txt` names never counts. Needs `sqlite3`. This node forgets announcements after two weeks by default, so a run more than two weeks after the one before can miss some.
 - The verdict that pruned the repo is a known mistake (`UNDO_PARDON` or `UNDO_LIFT` in the script).
 - The repo is still in the quarantine and is in `keep.txt`. rad-prune also seeds it again, and this lift does not count against `UNDO_MAX_COUNT` or `UNDO_MAX_GB`.
@@ -321,7 +315,7 @@ Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts
 
 A repo still in the quarantine goes back into storage, and a later run judges it. A deleted one is judged once this node fetches it again. Under a default seeding policy of `allow`, the node seeds both and fetches a deleted one by itself.
 
-A run lifts a block at most once per repo, and never one the audit log records as blocked before the prune. The exception is a repo the size (B) or stale (C) rule pruned again after a lift, with its delegates recorded. A push from one of those delegates lifts it again, each time. Those rules prune a repo for being idle, which such a push disproves. With `DISK_AWARE=1`, such a lift waits until free space would stay above the relaxed threshold plus `PRUNE_TARGET_MARGIN_PCT`. Unless the repo is in the quarantine and in `keep.txt`, it also never lifts the block on a repo:
+A run lifts a block at most once per repo, and never one the audit log records as blocked before the prune. The exception is a repo the size (B) or stale (C) rule pruned again after a lift. A push from one of its delegates lifts it every time, once there is room for it. Unless the repo is in the quarantine and in `keep.txt`, it also never lifts the block on a repo:
 
 - that the deny list pruned, or that `deny.txt` names by its id;
 - one of whose delegates `deny.txt` names, when the audit log or the quarantined copy names the delegates;
@@ -395,8 +389,8 @@ Every setting is an environment variable. Defaults shown.
 | `MAX_PRUNE_COUNT`   | `1000`  | Runaway guard: abort over this many repos                                                                                                                   |
 | `MAX_PRUNE_GB`      | `80`    | Runaway guard: abort over this many whole GiB                                                                                                               |
 | `RATCHET_FACTOR`    | `3`     | Hold back a rule that plans over this multiple of its recent median                                                                                         |
-| `RATCHET_RUNS`      | `8`     | How many of a rule's recent applied runs its median is taken from, counting only runs in which it could prune. With fewer than 3 readable logs, or a value under 3, nothing is held |
-| `RATCHET_FLOOR`     | `20`    | A rule planning this many repos or fewer is never held back                                                                                                 |
+| `RATCHET_RUNS`      | `8`     | How many of a rule's recent applied runs its median is taken from, counting only runs in which it could prune. With fewer than 3 readable logs, or a value under 3, nothing is skipped|
+| `RATCHET_FLOOR`     | `20`    | A rule planning this many repos or fewer is never skipped                                                                                                   |
 | `MAX_SCAN_FAIL_PCT` | `10`    | Abort if more than this share of the repos in storage vanished, could not be read or had no readable refs                                                                                |
 
 **Undo** ([what it does](#blocks-the-tool-lifts-on-its-own))
@@ -427,7 +421,7 @@ Every setting is an environment variable. Defaults shown.
 | Variable                                   | Default     | Meaning                                          |
 | ------------------------------------------ | ----------- | ------------------------------------------------ |
 | `DISK_AWARE`                               | `1`         | `0` turns off [disk pressure](#disk-pressure) and every check of free space: thresholds keep their relaxed values as the disk fills, and the size (B) and stale (C) rules prune at any free space |
-| `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above `max()` of these free: no pressure. The GB default is smaller on a disk under 250 GiB ([more](#disk-pressure)) |
+| `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above the larger of these free: no pressure. The GB default is smaller on a disk under 250 GiB ([more](#disk-pressure)) |
 | `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At/below `min()` of these: full pressure         |
 | `PRUNE_TARGET_MARGIN_PCT`                  | `5`         | How far above the relaxed threshold, in percent of the disk, the size (B) and stale (C) rules free space under pressure before they stop |
 | `*_AGG`, e.g. `STALE_YEARS_DAYS_AGG`       | per knob    | Full-pressure endpoint for each knob that scales (defaults in the script, next to the knob) |
@@ -439,9 +433,9 @@ ABS_SIZE_FLOOR_MB=1000 STALE_YEARS_DAYS=99999 rad prune
 
 ## Run it on a schedule
 
-After a reviewed first run, a daily cron keeps the seed trimmed. Weekly is too slow for a seed whose disk fills fast. Leaving out `--force` keeps both safety stops on: the runaway caps, and the hold on a rule that plans far more repos than usual.
+After a reviewed first run, a daily cron keeps the seed trimmed. Weekly is too slow for a seed whose disk fills fast. Leaving out `--force` keeps both safety stops on: the runaway caps, and the stop on a rule that suddenly plans far more repos than usual.
 
-On NixOS, the module's timer does this instead (see NixOS above).
+On [NixOS](#nixos), the module's timer does this instead.
 
 Cron runs with a minimal environment, so `HOME` and `PATH` have to be spelled out. Substitute the user your node runs as:
 
@@ -470,7 +464,7 @@ Anything this tool does is written to `$RAD_HOME/prune-audit/` (default `~/.radi
 - **`first-seen.tsv`**: when this seed first saw each repo. The spam-batch (D) and media (F) rules read it as a repo's creation date, and the search for copies of denied files reads it to tell which repo held a listed file first. Written by every run, dry or not, except `rad prune check-mine`.
 - **`last-run/`**: what the last run decided and what it decided it on, untrimmed and tab-separated, whether or not that run acted. The terminal folds repetitive rows and cuts each evidence table to its top few; these files hold all of it. Replaced whole by the next run that gets far enough to write them, so check the dated `#` line at the top of each, which names the run that wrote it.
   - `plan.tsv`: every repo the run planned to prune, one row each, same columns as the audit log above. It is the plan, not the outcome. An applying run's `prune-*.log` lists what that run went on to prune.
-  - `held.tsv`: every rule an unattended run would hold back for planning far more than usual. Its repos are still listed in `plan.tsv`, since `--force` or a yes would prune them.
+  - `held.tsv`: every rule an unattended run would skip for planning far more repos than usual. Its repos are still listed in `plan.tsv`, since `--force` or a yes would prune them.
   - `unprune-plan.tsv`: each block the run plans to [lift](#blocks-the-tool-lifts-on-its-own), holds for a later run, or leaves blocked, with why and whether the repo is quarantined, deleted or still in storage. It is the plan, not the outcome; the audit log's `# unblocked:` lines record each lift.
   - `scan-errors.txt`: everything the run could not read.
   - `A-junk-name-kept-imports.tsv`: every junk-named repo the junk-name rule (A) kept because its history starts more than 14 days before its `rad init`.
