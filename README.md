@@ -45,7 +45,7 @@ A NixOS module with a daily timer, using the `rad` of `services.radicle`. Each r
 
 ```nix
 {
-  inputs.rad-prune.url = "github:maninak/radicle-seed-prune/v0.9.0"; # a release tag. Change it to upgrade
+  inputs.rad-prune.url = "github:maninak/radicle-seed-prune/v0.9.1"; # a release tag. Change it to upgrade
 
   outputs = { nixpkgs, rad-prune, ... }: {
     nixosConfigurations.seed = nixpkgs.lib.nixosSystem {
@@ -64,7 +64,7 @@ A NixOS module with a daily timer, using the `rad` of `services.radicle`. Each r
 }
 ```
 
-Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.9.0` runs it with the `rad` on your `PATH`.
+Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.9.1` runs it with the `rad` on your `PATH`.
 
 ### Requirements
 
