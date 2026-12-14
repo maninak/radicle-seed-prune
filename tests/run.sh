@@ -3889,6 +3889,37 @@ unset KEEP_FILE; rm -f "$RSP_HOME/keep.txt"
   && ok "--apply blocks again a pruned repo whose block a late unseed removed, and only that" \
   || no "a lost block stayed lost, or a seeded or lifted repo was blocked: $blocked"
 
+# --apply takes a blocked repo that is not in storage off the list the node announces, both one
+# an earlier run pruned (zgonebk) and one this run prunes (zjunk1), and on a run that prunes
+# nothing. A blocked repo in storage (zbwid9), an unblocked one that is gone (zfreebk), another
+# node's row for zgonebk, and a dry run's database all stay.
+build_fixture; assert_isolated
+if command -v sqlite3 >/dev/null 2>&1; then
+  mkdir -p "$RSP_HOME/node"
+  undo_block zgonebk zbwid9
+  { echo "create table routing (repo text, node text, timestamp integer, unique(repo, node));"
+    for r in zgonebk zjunk1 zbwid9 zfreebk; do
+      echo "insert into routing values ('rad:$r', '$RSP_NID', 1);"
+    done
+    echo "insert into routing values ('rad:zgonebk', 'z6Mkpeer', 1);"
+  } | sqlite3 "$RSP_HOME/node/node.db"
+  listed(){ sqlite3 "$RSP_HOME/node/node.db" "select repo from routing where node = '$RSP_NID'" \
+              | sort | tr '\n' ' '; }
+  DISK_AWARE=0 RULES=A run >/dev/null
+  dry=$(listed)
+  DISK_AWARE=0 RULES=H "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null >/dev/null 2>&1
+  idle=$(listed)
+  DISK_AWARE=0 RULES=A "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null >/dev/null 2>&1
+  peer=$(sqlite3 "$RSP_HOME/node/node.db" "select count(*) from routing where node = 'z6Mkpeer'")
+  { [ "$dry" = "rad:zbwid9 rad:zfreebk rad:zgonebk rad:zjunk1 " ] && [ "$peer" = 1 ] \
+    && [ "$idle" = "rad:zbwid9 rad:zfreebk rad:zjunk1 " ] \
+    && [ "$(listed)" = "rad:zbwid9 rad:zfreebk " ]; } \
+    && ok "--apply takes pruned repos, and no others, off the list the node announces" \
+    || no "the node lists the wrong repos: dry '$dry', idle '$idle', pruned '$(listed)', peer $peer"
+else
+  skip "unlisting pruned repos (sqlite3 is not installed)"
+fi
+
 # A log from before delegates were recorded leaves the quarantined copy to name them, and a
 # delegate deny.txt names keeps the block.
 build_fixture; assert_isolated

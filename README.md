@@ -70,7 +70,7 @@ Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`
 
 - `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, glibc's `iconv` and coreutils on `PATH`.
 - OpenSSL 3 for the media (F) and malware (H) rules, and `gzip` for the media rule (F). `openssl version` shows which OpenSSL you have; Debian 12, Ubuntu 22.04 and later ship 3.
-- Optional: `sqlite3`, to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
+- Optional: `sqlite3`, to stop the node announcing repos that were pruned ([more](#safety-and-recovery)), and to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
 
 Run it as the user that owns the Radicle home you want pruned, or set `RAD_HOME` to that home.
 
@@ -261,7 +261,7 @@ rad block  <rid>                              # set an explicit block, so defaul
 mv <storage>/<rid> <audit>/quarantine/<rid>   # out of storage, still on disk
 ```
 
-The node keeps running during a prune. After a large first run, `sudo systemctl restart radicle-node` clears a stale "inventory announce limit" warning; `--restart-node` runs that restart for you, if the run has the rights to. On some heartwood versions `rad node inventory` still lists removed repos afterwards. That listing is cosmetic, and the repos are gone.
+The node keeps running during a prune. After a large first run, `sudo systemctl restart radicle-node` clears a stale "inventory announce limit" warning; `--restart-node` runs that restart for you, if the run has the rights to. Each `--apply` run also takes the pruned repos off the list the node announces to its peers, which needs `sqlite3` on a node whose default seeding policy is `allow`.
 
 ### Quarantine
 

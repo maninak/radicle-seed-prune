@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The node no longer keeps announcing pruned repos to its peers** ([details](./README.md#safety-and-recovery)). A node whose default seeding policy is `allow` used to list them for good. On a seed of more than 2,973 repos, the most one announcement can name, they also took up room meant for the repos it does have. The next `--apply` also clears those that earlier releases left behind. Needs `sqlite3`.
+
 ## [0.9.1] - 2026-12-10
 
 ### Changed

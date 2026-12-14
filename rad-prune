@@ -234,8 +234,8 @@
 #   Per-run runaway caps abort a suspiciously large plan unless --force. Deleting a blocked
 #   repo's dir with the node running is safe. After a large first run, `sudo systemctl
 #   restart radicle-node` (or --restart-node) clears the stale "inventory announce limit" log
-#   warning. Some heartwood versions still list removed RIDs in `rad node inventory`
-#   afterwards, which is cosmetic.
+#   warning. --apply also takes pruned repos off the list the node announces (see
+#   unlist_gone, which needs sqlite3).
 #
 # USAGE
 #   Installed on PATH as rad-prune, it runs as `rad prune`, the spelling below. rad-prune and
@@ -6195,6 +6195,46 @@ malware_block_named() {
   fi
 }
 
+# Takes the repos this seed no longer holds off the list its node announces, so peers stop
+# asking for them and each announcement, which has room for 2,973 repos, names ones it has. The
+# node announces its own rows in node.db's routing table. `rad unseed` drops such a row only
+# for a repo with a seeding policy of its own, which one held under a default "allow" lacks.
+# Blocking one and unseeding it after would drop the row, but the node would then announce its
+# whole list to every peer once per repo. Deleting the rows here is the node's own statement,
+# run once, and the node reads the table again at its next change or restart.
+# Only a repo that is blocked and not in storage loses its row: the block keeps it from being
+# fetched back, and `rad seed`, which quarantine restore runs, adds the row again.
+unlist_gone() {
+  local nodedb="$RAD_HOME/node/node.db" rid nunlisted
+  if ! blocked_now > "$tmp/unlist-blocked"; then
+    echo "# WARN '$RAD seed' failed, so the node may keep announcing repos it no longer holds." >&2
+    return 0
+  fi
+  while IFS= read -r rid; do
+    [ -e "$STORAGE/$rid" ] || printf 'rad:%s\n' "$rid"
+  done < "$tmp/unlist-blocked" > "$tmp/unlist-gone"
+  [ -s "$tmp/unlist-gone" ] || return 0
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    # Under any other default, `rad unseed` already dropped the rows.
+    [ "$undo_default" != allow ] \
+      || echo "# sqlite3 is not installed, so the node may keep announcing repos it no longer" \
+              "holds."
+    return 0
+  fi
+  if ! nunlisted=$(sqlite3 "file:$nodedb?mode=rw" \
+         ".timeout 10000" \
+         "create temp table gone(rid text);" ".import $tmp/unlist-gone gone" \
+         "delete from routing where node = '$OUR_NID' and repo in (select rid from gone);" \
+         "select changes();" 2> "$tmp/unlist-err"); then
+    echo "# WARN could not update $nodedb, so the node may keep announcing repos it no longer" \
+         "holds: $(head -c 200 "$tmp/unlist-err" | LC_ALL=C tr -c '[:print:]' ' ')" >&2
+    return 0
+  fi
+  [ "$nunlisted" = 0 ] \
+    || echo "# took $(count "$nunlisted" repo repos) this seed no longer holds off the list the" \
+            "node announces. The node announces the shorter list at its next change or restart."
+}
+
 if [ "$APPLY" = 0 ]; then
   if [ "$blocked" -gt 0 ]; then
     echo "# DRY RUN no repo was pruned. $(count "$blocked" peer peers) blocked, as answered" \
@@ -6246,6 +6286,7 @@ if [ "$nplan" = 0 ]; then
   undo_apply
   quar_purge_expired
   quar_purge_all_if_critical
+  unlist_gone
   deny_block_ahead
   malware_block_named
   echo "# nothing to prune"
@@ -6347,6 +6388,7 @@ quar_purge_expired
 quar_purge_all_if_critical
 
 if [ "$nplan" = 0 ]; then
+  unlist_gone
   deny_block_ahead
   malware_block_named
   echo "# nothing pruned: every verdict in the plan was held back (see HELD BACK above)." >&2
@@ -6521,6 +6563,7 @@ fi
   echo "# The audit log lists the plan, not what got deleted." >&2
 }
 
+unlist_gone
 deny_block_ahead
 malware_block_named
 
