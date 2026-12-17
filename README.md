@@ -71,6 +71,7 @@ Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`
 - `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, `flock`, glibc's `iconv` and coreutils on `PATH`.
 - OpenSSL 3 for the media (F) and malware (H) rules, and `gzip` for the media rule (F). `openssl version` shows which OpenSSL you have; Debian 12, Ubuntu 22.04 and later ship 3.
 - Optional: `sqlite3`, to stop the node announcing repos that were pruned ([more](#safety-and-recovery)), and to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
+- Optional: `btrfs-progs`, to read a btrfs quota on storage ([more](#disk-pressure)).
 
 Run it as the user that owns the Radicle home you want pruned, or set `RAD_HOME` to that home.
 
@@ -241,7 +242,7 @@ The run's output header prints the live pressure and the effective thresholds. P
 
 Under pressure, the size (B) and stale (C) rules prune their biggest repos first and stop once free space would be `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above the relaxed threshold.
 
-A btrfs quota on storage's subvolume counts as the disk (needs `btrfs-progs`). For any other cap `df` does not show, such as a user quota, set `STORAGE_LIMIT_GB`.
+A btrfs quota on storage's subvolume counts as the disk (needs `btrfs-progs` and Linux 6.1 or later). For any other cap `df` does not show, such as a user quota, set `STORAGE_LIMIT_GB`.
 
 ## Safety and recovery
 
@@ -267,7 +268,7 @@ The node keeps running during a prune. After a large first run, `sudo systemctl 
 
 ### Quarantine
 
-A pruned repo moves to `$AUDIT_DIR/quarantine/<rid>` instead of being deleted, and can be restored for `QUARANTINE_DAYS` (7) days. After that, the next `--apply` run that goes ahead (past the runaway caps and the prompt) deletes it for good, even if that run prunes nothing itself. At or under the critical free-space threshold, such a run empties the whole quarantine. No `--apply` run, `quarantine purge` or `quarantine delete --all` deletes a repo listed in `keep.txt` from the quarantine, even at the critical threshold ([more](#blocks-the-tool-lifts-on-its-own)). `QUARANTINE=0` deletes outright and keeps nothing.
+A pruned repo moves to `$AUDIT_DIR/quarantine/<rid>` instead of being deleted, and can be restored for `QUARANTINE_DAYS` (7) days. After that, the next `--apply` run that goes ahead (past the runaway caps and the prompt) deletes it for good, even if that run prunes nothing itself. At or under the critical free-space threshold, such a run empties the whole quarantine if that gives storage room, so not when the quarantine is on another disk, or outside a full quota on storage. No `--apply` run, `quarantine purge` or `quarantine delete --all` deletes a repo listed in `keep.txt` from the quarantine, even at the critical threshold ([more](#blocks-the-tool-lifts-on-its-own)). `QUARANTINE=0` deletes outright and keeps nothing.
 
 Deleting a quarantined repo by hand (`rm -rf`) is safe at any time and only costs the ability to restore it.
 
@@ -425,7 +426,7 @@ Every setting is an environment variable. Defaults shown.
 | `DISK_AWARE`                               | `1`         | `0` turns off [disk pressure](#disk-pressure) and every check of free space: thresholds keep their relaxed values as the disk fills, and the size (B) and stale (C) rules prune at any free space |
 | `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above the larger of these free: no pressure. The GB default is smaller on a disk under 250 GiB ([more](#disk-pressure)) |
 | `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At/below `min()` of these: full pressure         |
-| `STORAGE_LIMIT_GB`                         | unset       | Treat storage's disk as this many GB, for a quota `df` does not show. Under a user quota, subtract what else that user keeps |
+| `STORAGE_LIMIT_GB`                         | unset       | Treat storage's disk as this many GB, for a quota `df` does not show. Use the quota's hard limit, minus what else counts against it. Storage and its quarantine over it stop the run (exit 2) |
 | `PRUNE_TARGET_MARGIN_PCT`                  | `5`         | How far above the relaxed threshold, in percent of the disk, the size (B) and stale (C) rules free space under pressure before they stop |
 | `*_AGG`, e.g. `STALE_YEARS_DAYS_AGG`       | per knob    | Full-pressure endpoint for each knob that scales (defaults in the script, next to the knob) |
 

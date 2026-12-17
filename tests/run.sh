@@ -2642,6 +2642,63 @@ capped=$(env PATH="$fakedf:$PATH" $small STORAGE_LIMIT_GB=1 "$SCRIPT" 2>&1)
   && grep -q '^# disk .* of STORAGE_LIMIT_GB=1 ' <<<"$capped"; } \
   && ok "STORAGE_LIMIT_GB caps the disk free space is read from" \
   || no "STORAGE_LIMIT_GB was not read as the disk"
+# Storage over a STORAGE_LIMIT_GB it cannot pass means the setting is wrong, so the run stops
+# as on any bad setting, before pruning at full pressure.
+fakedu="$ROOT/fakedu"; mkdir -p "$fakedu"
+printf '#!/bin/sh\nprintf "2000000000\\t%%s\\n" "$3"\n' > "$fakedu/du"; chmod +x "$fakedu/du"
+over=$(env PATH="$fakedu:$fakedf:$PATH" $small STORAGE_LIMIT_GB=1 "${NOTTY[@]}" "$SCRIPT" \
+         --apply </dev/null 2>&1) && rc=0 || rc=$?
+{ [ "$rc" = 2 ] && [ -d "$STORAGE/zbig2" ] && ! grep -q '^# disk' <<<"$over" \
+  && grep -qE '^# STORAGE_LIMIT_GB=1 is less than the [0-9.]+ GB du counts' <<<"$over"; } \
+  && ok "storage over STORAGE_LIMIT_GB stops the run with exit 2" \
+  || no "storage over STORAGE_LIMIT_GB ran on (rc=$rc)"
+# A full quota frees nothing by emptying a quarantine outside storage's subvolume, so its
+# copies stay. Another device number stands in for another subvolume: /dev/shm.
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "fake 976562500 97656250 878906250 10% /"' > "$fakedf/df"
+echo 0 > "$sysfs/fsid/qgroups/inconsistent"; echo 1 > "$group/limit_flags"
+echo 10000000 > "$group/max_referenced"; echo 10000000 > "$group/referenced"
+shm=$(mktemp -d -p /dev/shm rsp-quar-XXXXXX)
+Q="$RSP_HOME/prune-audit/quarantine"
+rm -rf "$Q"; mkdir -p "$RSP_HOME/prune-audit" "$shm/zfreshquar"; ln -s "$shm" "$Q"
+outside=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" DISK_AWARE=1 RULES= \
+            "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1)
+{ [ "$(stat -L -c %d "$Q")" != "$(stat -L -c %d "$STORAGE")" ] && [ -d "$Q/zfreshquar" ] \
+  && grep -q '^# disk .* btrfs quota' <<<"$outside"; } \
+  && ok "a full btrfs quota leaves a quarantine outside it alone" \
+  || no "a full btrfs quota emptied a quarantine outside it"
+# A full disk under a quota with room left gets room back from that same quarantine.
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "fake 976562500 975513924 1048576 99% /"' > "$fakedf/df"
+echo 500000000000 > "$group/max_referenced"
+fulldisk=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" DISK_AWARE=1 RULES= \
+             "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1)
+{ [ ! -e "$Q/zfreshquar" ] && grep -q '^# disk .* btrfs quota' <<<"$fulldisk"; } \
+  && ok "a full disk under a roomy btrfs quota empties a quarantine beside storage" \
+  || no "a full disk under a roomy btrfs quota kept a quarantine whose deletion frees it"
+# Due copies outside the quota free disk but no room under it, so free space after the purge
+# is the 1.5 MB room, under the 2 MB relaxed threshold, and B prunes. Read as disk alone, the
+# 50 MB of copies would leave it idle.
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "fake 976562500 976561524 976 99% /"' > "$fakedf/df"
+echo 10000000 > "$group/max_referenced"; echo 8500000 > "$group/referenced"
+mkdir -p "$shm/zoldquar"; truncate -s 50000000 "$shm/zoldquar/filler"
+touch -d "40 days ago" "$shm/zoldquar"
+belowroom=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" DISK_AWARE=1 \
+              PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
+              ABS_SIZE_FLOOR_MB=1 ABS_SIZE_FLOOR_MB_AGG=1 RULES=B "$SCRIPT" 2>&1)
+{ grep -qE '^zbig2 .* size-outlier ' <<<"$belowroom" \
+  && ! grep -q '+0.1 GB due out of quarantine' <<<"$belowroom"; } \
+  && ok "due copies outside a btrfs quota count as free only up to the room under it" \
+  || no "due copies outside a btrfs quota read as room under it: $(grep -m1 '^# disk' <<<"$belowroom")"
+rm -rf "$shm" "$Q"
+# A kernel before 6.1 does not say whether the counts are current, so they are not read.
+rm "$sysfs/fsid/qgroups/inconsistent"
+oldkernel=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" $small "$SCRIPT" 2>&1)
+{ ! grep -q 'btrfs quota' <<<"$(grep '^# disk' <<<"$oldkernel")" \
+  && grep -q 'WARN .* this kernel does not say whether' <<<"$oldkernel"; } \
+  && ok "btrfs quota counts a kernel cannot vouch for are not read, and it says so" \
+  || no "btrfs quota counts were read on a kernel that cannot say they are current"
 
 # A caught-up seed has an empty plan every week, so the purge runs then too, or quarantined
 # disk never comes back.
