@@ -10,13 +10,13 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Fixed
 
-- **A btrfs quota on storage now counts as the disk** ([details](./README.md#disk-pressure)). The size (B) and stale (C) rules used to stay idle while the quota filled, since `df` does not show it. Needs `btrfs-progs`. Thanks to justarandomgeek for the report.
+- **A btrfs quota on storage now counts as the disk** ([details](./README.md#disk-pressure)). The size (B) and stale (C) rules used to stay idle while the quota filled. Needs `btrfs-progs`. Thanks to justarandomgeek for the report.
 - **On btrfs, quarantine copies due for deletion count as free space when storage is its own subvolume without a quota**, so a run no longer prunes for space the quarantine is about to free.
-- **The node no longer keeps announcing pruned repos to its peers** ([details](./README.md#safety-and-recovery)). A node whose default seeding policy is `allow` used to list them for good. On a seed of more than 2,973 repos, the most one announcement can name, they also took up room meant for the repos it does have. The next `--apply` also clears those that earlier releases left behind. Needs `sqlite3`.
-- **A repo the automatic undo brings back from the quarantine now comes with a reminder to restart the node.** The line `quarantine restore` already prints shows after the undo too. The node still announces such a repo only after it restarts, and until now nothing said so.
-- **A run no longer says repos are "left for a later run" when it pruned none for space.** The line now shows only when the size (B) or stale (C) rule pruned some repos and stopped at the target. It used to show over an empty plan too, when free space and the quarantine already reached the target.
-- **A dry run with other settings during a scheduled `--apply` can no longer leave a cache that a later run trusts.** Only one run at a time now uses the scan cache, and a run that finds it in use reads every repo and says so, without waiting. A later run could reuse what such a dry run had read under its own settings, and prune on it.
-- **A repo can no longer slip past the junk-name (A), spam-batch (D) and malware (H) rules by putting a line break and its own id in its description.** A repo that `rad ls --all` lists twice is now named from its identity document. It used to go unnamed, with a warning, so those rules passed over it.
+- **The node no longer keeps announcing pruned repos to its peers** ([details](./README.md#safety-and-recovery)). A node whose default seeding policy is `allow` used to list them for good, and on a seed of over 2,973 repos they took room in its announcements from repos it has. The next `--apply` also clears those that earlier releases left behind. Needs `sqlite3`.
+- **After the automatic undo brings repos back from the quarantine, the run says to restart the node**, which announces them only once it restarts.
+- **A run no longer says repos are "left for a later run" when the size (B) and stale (C) rules pruned none.**
+- **A dry run during a scheduled `--apply` can no longer leave a cache that a later run prunes on.** One run at a time uses the scan cache. Another run meanwhile reads every repo, without waiting.
+- **A repo can no longer dodge the junk-name (A), spam-batch (D) and malware (H) rules with a line break and its own id in its description.** Such a repo is now named from its identity document.
 
 ## [0.9.1] - 2026-12-10
 
