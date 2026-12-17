@@ -536,10 +536,80 @@ rule_label() {
 # and UNDO_MAX_GB stay fixed: the biggest repo of a full-pressure plan can push it past a
 # scaled cap, which aborts the run, and a scaled lift budget never fits a repo bigger than it.
 DISK_SCALE_REF_GIB=250   # radicle.at's 252 GiB, rounded down so that disk keeps every amount
-# Bytes of the disk storage is on, or 0 when df cannot say, which keeps the measured amounts.
-# Both amounts act only with DISK_AWARE=1, where a run that cannot read the size stops.
+
+# --- a cap on storage below its filesystem --- df gives the size and free space of the
+# filesystem storage is on, and does not show a quota that caps storage below it. Under a
+# cap, this block makes the cap the disk: its size scales the amounts above, and free space
+# is the room left under it, or the filesystem's free space if that is less.
+# The most GB (10^9 bytes) storage, plus a quarantine on its filesystem, may take up, as du
+# counts them. Under a user or group quota, set it to the quota minus what else that user
+# keeps. Empty reads a btrfs quota on storage's subvolume, or else the filesystem.
+STORAGE_LIMIT_GB="${STORAGE_LIMIT_GB:-}"
+# Where the kernel lists btrfs filesystems and their quota groups. tests/run.sh fakes one.
+BTRFS_SYSFS="${RSP_TEST_BTRFS_SYSFS:-/sys/fs/btrfs}"
+
+# The /sys/fs/btrfs directory of the btrfs filesystem $1 is on, or nothing when none matches.
+# Found by block device, because each btrfs subvolume has a device number of its own, so stat
+# cannot tell two subvolumes of one filesystem from two filesystems.
+btrfs_dir() {
+  local dev link
+  dev=$(df -P "$1" 2>/dev/null | awk 'NR == 2 { print $1 }') || true
+  [ -n "$dev" ] || return 0
+  dev=$(readlink -f -- "$dev") || return 0
+  for link in "$BTRFS_SYSFS"/*/devices/"${dev##*/}"; do
+    if [ -e "$link" ]; then echo "${link%/devices/*}"; return 0; fi
+  done
+  return 0
+}
+
+# What the btrfs quota group of storage's subvolume allows and counts now, in bytes, as
+# "limit used", read from its own counters, which are what stops a write. Nothing when quotas
+# are off, the counters need a rescan, or the group has no limit above 0. A group can limit
+# the bytes its subvolume refers to, the bytes only it holds, or both, and the one with less
+# room left is the cap. limit_flags is 1 when the first is enforced, 2 for the second and 3
+# for both, and a limit without its flag is not enforced.
+btrfs_quota() {
+  local fs id group
+  fs=$(btrfs_dir "$STORAGE")
+  [ -n "$fs" ] && [ -d "$fs/qgroups" ] || return 0
+  [ "$(cat "$fs/qgroups/inconsistent" 2>/dev/null)" = 0 ] || return 0
+  id=$(btrfs inspect-internal rootid "$STORAGE" 2>/dev/null) || return 0
+  group="$fs/qgroups/0_$id"
+  [ -r "$group/limit_flags" ] || return 0
+  awk -v flags="$(cat "$group/limit_flags" 2>/dev/null)" \
+      -v rfer="$(cat "$group/referenced" 2>/dev/null)" \
+      -v rfer_max="$(cat "$group/max_referenced" 2>/dev/null)" \
+      -v excl="$(cat "$group/exclusive" 2>/dev/null)" \
+      -v excl_max="$(cat "$group/max_exclusive" 2>/dev/null)" '
+    BEGIN {
+      if (flags % 2 == 1 && rfer_max > 0) { limit = rfer_max; used = rfer }
+      if (int(flags / 2) % 2 == 1 && excl_max > 0 \
+          && (limit == "" || excl_max - excl < limit - used)) {
+        limit = excl_max; used = excl
+      }
+      if (limit != "") printf "%.0f %.0f\n", limit, used
+    }' 2>/dev/null || true
+}
+
+# Bytes of the cap on storage: STORAGE_LIMIT_GB, or a btrfs quota, or nothing.
+storage_cap() {
+  if [ -n "$STORAGE_LIMIT_GB" ]; then
+    awk -v g="$STORAGE_LIMIT_GB" 'BEGIN { if (g > 0) printf "%.0f\n", g * 1e9 }'
+  else
+    btrfs_quota | awk '{ print $1 }'
+  fi
+}
+
+# Bytes of the disk storage is on, or 0 when df cannot say, which keeps the measured amounts,
+# or the cap on storage when that is smaller. Both amounts act only with DISK_AWARE=1, where a
+# run that cannot read the size stops.
 disk_size=$(df -Pk "$STORAGE" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $2 * 1024 }') \
   || true
+cap_size=$(storage_cap) || true
+if [ -n "$cap_size" ] && awk -v c="$cap_size" -v d="${disk_size:-0}" 'BEGIN { exit !(c < d) }'
+then
+  disk_size=$cap_size
+fi
 # Whole GB, since the settings take whole numbers, and at least 1.
 disk_scaled() {
   awk -v gb="$1" -v size="${disk_size:-0}" -v ref="$DISK_SCALE_REF_GIB" 'BEGIN {
@@ -1962,8 +2032,62 @@ case $UNDO in
   0|1) ;;
   *) echo "# UNDO must be 0 or 1, not '$UNDO'." >&2; exit 2 ;;
 esac
+# 0 would read as a full disk and prune at full pressure, and a word reads as 0 to awk.
+case $STORAGE_LIMIT_GB in
+  '') ;;
+  0*|*[!0-9]*|?????????????*)
+    echo "# STORAGE_LIMIT_GB must be empty or a whole number of GB from 1, not" \
+         "'$STORAGE_LIMIT_GB'." >&2
+    exit 2 ;;
+esac
 
-# disk pressure p in [0,1] on the storage filesystem
+# Whether $1 and $2 are on one filesystem. btrfs gives each subvolume its own device number.
+same_filesystem() {
+  local fs1 fs2
+  [ "$(stat -L -c %d "$1")" = "$(stat -L -c %d "$2")" ] && return 0
+  fs1=$(btrfs_dir "$1"); fs2=$(btrfs_dir "$2")
+  [ -n "$fs1" ] && [ "$fs1" = "$fs2" ]
+}
+
+# Says why no btrfs quota on storage was read, since free space then comes from df, which does
+# not show one. A quota group above the subvolumes (level 1 and up) can hold storage's, and
+# only root can list which subvolumes it holds, so a limit on one is named whether or not it
+# holds storage. Setting STORAGE_LIMIT_GB silences all of these.
+btrfs_quota_warn() {
+  local fs limited
+  fs=$(btrfs_dir "$STORAGE")
+  if [ -z "$fs" ]; then
+    [ "$(stat -f -L -c %T "$STORAGE" 2>/dev/null)" = btrfs ] || return 0
+    echo "# WARN $STORAGE is on btrfs, but its filesystem is not found under $BTRFS_SYSFS," \
+         "so a btrfs quota on it is not read. Free space comes from df, which shows no" \
+         "quota. If storage has one, set STORAGE_LIMIT_GB to it. If not, set it to the" \
+         "disk's size or more to silence this." >&2
+    return 0
+  fi
+  [ -d "$fs/qgroups" ] || return 0
+  if [ "$(cat "$fs/qgroups/inconsistent" 2>/dev/null)" != 0 ]; then
+    echo "# WARN btrfs quotas on the filesystem of $STORAGE need a rescan" \
+         "(btrfs quota rescan), so their counts are not read. Free space comes from df," \
+         "which shows no quota." >&2
+  elif ! command -v btrfs >/dev/null 2>&1; then
+    echo "# WARN btrfs quotas are on for the filesystem of $STORAGE, but without the btrfs" \
+         "command (btrfs-progs) rad-prune cannot tell which quota group is storage's. Free" \
+         "space comes from df, which shows no quota. Install btrfs-progs, or set" \
+         "STORAGE_LIMIT_GB." >&2
+  fi
+  # A limit is enforced only with its flag, 1 or 2, as btrfs_quota reads it.
+  limited=$(cat "$fs"/qgroups/[1-9]*_*/limit_flags 2>/dev/null \
+              | awk '$1 % 4 != 0 { n++ } END { print n + 0 }') || true
+  if [ "${limited:-0}" -gt 0 ]; then
+    echo "# WARN $limited btrfs quota group(s) above the subvolumes on the filesystem of" \
+         "$STORAGE have a limit, and only root can list which subvolumes each holds. If one" \
+         "holds storage, set STORAGE_LIMIT_GB to its limit. If none does, set it to the" \
+         "disk's size or more, to read free space from df and silence this." >&2
+  fi
+  return 0
+}
+
+# disk pressure p in [0,1] on the space storage may grow into
 read -r disk_total disk_avail < <(df -Pk "$STORAGE" \
   | awk 'NR==2{printf "%.0f %.0f\n", $2*1024, $4*1024}') || true
 : "${disk_total:=0}"; : "${disk_avail:=0}"
@@ -1974,12 +2098,62 @@ if [ "$DISK_AWARE" = 1 ] && [ "$disk_total" = 0 ]; then
        "unknown. DISK_AWARE=0 runs without disk pressure." >&2
   exit 5
 fi
+# Under a cap on storage smaller than its filesystem, the disk is the cap, and free space is
+# the room left under it, or the filesystem's free space where that is less. A cap the
+# filesystem's size reaches is no cap. What storage takes up under STORAGE_LIMIT_GB is
+# measured with du, one pass over storage, and a btrfs quota counts its own. DISK_AWARE=0
+# reads no free space, so it skips all this.
+cap_limit=""; cap_used=""; cap_from=""
+if [ "$DISK_AWARE" = 1 ] && [ -n "$STORAGE_LIMIT_GB" ]; then
+  cap_limit=$(storage_cap)
+  if awk -v l="$cap_limit" -v t="$disk_total" 'BEGIN { exit !(l < t) }'; then
+    cap_from="STORAGE_LIMIT_GB"
+    cap_used=$(du -sB1 "$STORAGE" 2>/dev/null | cut -f1) || true
+    if [ -d "$quar" ] && same_filesystem "$quar" "$STORAGE"; then
+      quar_disk=$(du -sB1 "$quar" 2>/dev/null | cut -f1) || true
+      cap_used=$(awk -v s="${cap_used:-0}" -v q="${quar_disk:-0}" \
+                   'BEGIN { printf "%.0f", s + q }')
+    fi
+    if awk -v u="${cap_used:-0}" -v l="$cap_limit" 'BEGIN { exit !(u > l) }'; then
+      awk -v u="${cap_used:-0}" -v g="$STORAGE_LIMIT_GB" 'BEGIN {
+        printf "# WARN storage takes up %.1f GB, more than STORAGE_LIMIT_GB=%d, so pressure" \
+               " is full.\n", u / 1e9, g }' >&2
+    fi
+  fi
+elif [ "$DISK_AWARE" = 1 ]; then
+  read -r cap_limit cap_used < <(btrfs_quota) || true
+  if [ -n "$cap_limit" ] && awk -v l="$cap_limit" -v t="$disk_total" 'BEGIN { exit !(l < t) }'
+  then
+    cap_from="btrfs quota"
+  else
+    btrfs_quota_warn
+  fi
+fi
+if [ -n "$cap_from" ]; then
+  read -r disk_total disk_avail < <(awk -v l="$cap_limit" -v u="${cap_used:-0}" \
+      -v a="$disk_avail" 'BEGIN {
+    room = l - u; if (room < 0) room = 0
+    printf "%.0f %.0f\n", l, (room < a) ? room : a }')
+fi
+
+# Whether $1 takes up the space free space is read from, so that deleting it gives storage
+# room. Under a btrfs quota that is storage's own subvolume, and elsewhere storage's
+# filesystem.
+in_storage_space() {
+  if [ "$cap_from" = "btrfs quota" ]; then
+    [ "$(btrfs inspect-internal rootid "$1" 2>/dev/null)" \
+      = "$(btrfs inspect-internal rootid "$STORAGE" 2>/dev/null)" ] \
+      && [ "$(btrfs_dir "$1")" = "$(btrfs_dir "$STORAGE")" ]
+  else
+    same_filesystem "$1" "$STORAGE"
+  fi
+}
 # Pressure counts what this run's purge is about to free as free already, or the run would
-# prune a second wave for space the due copies give back. Only a quarantine on the storage
-# filesystem counts.
+# prune a second wave for space the due copies give back. Only a quarantine in the space free
+# space is read from counts.
 quar_due=0
 if [ "$QUARANTINE" = 1 ] && [ -d "$quar" ] \
-   && [ "$(stat -L -c %d "$quar")" = "$(stat -L -c %d "$STORAGE")" ]; then
+   && in_storage_space "$quar"; then
   # Summed line by line: xargs splits a long list over several du calls, each with a total.
   quar_due=$(quar_expired | xargs -r -d '\n' du -sb 2>/dev/null \
                | awk '{ s += $1 } END { printf "%.0f", s }') || true
@@ -2063,7 +2237,13 @@ if [ "$DISK_AWARE" = 1 ]; then
 else
   pressure="pressure off (DISK_AWARE=0)"
 fi
-header_line disk "${free_gb} GB free (${free_pct}%)${due_note}   $pressure"
+cap_note=""
+case $cap_from in
+  "btrfs quota")
+    cap_note=$(awk -v t="$disk_total" 'BEGIN { printf " of a %.1f GB btrfs quota", t / 1e9 }') ;;
+  STORAGE_LIMIT_GB) cap_note=" of STORAGE_LIMIT_GB=$STORAGE_LIMIT_GB" ;;
+esac
+header_line disk "${free_gb} GB free (${free_pct}%)${cap_note}${due_note}   $pressure"
 
 # One rule per line. The status has its own column, so a rule that is off or idle stands out.
 rule_line() {
@@ -3384,25 +3564,28 @@ find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -printf '%f\t%T@\n' 2>>"$scanerr
   > "$tmp/mtimes" || true
 
 # What storage and the quarantine hold on the disk free space is read from, for history.log,
-# in apparent size like the scan so runs compare like for like. A quarantine on another
-# filesystem takes nothing from this one's free space.
+# in apparent size like the scan so runs compare like for like. A quarantine outside that
+# space takes nothing from its free space.
 used_bytes=$(awk -F'\t' '{ s += $1 } END { printf "%.0f", s }' "$tmp/du")
 quar_bytes=0
-if [ -d "$quar" ] && [ "$(stat -L -c %d "$quar")" = "$(stat -L -c %d "$STORAGE")" ]; then
+if [ -d "$quar" ] && in_storage_space "$quar"; then
   # du prints the total even when it cannot read a file, then exits 1.
   quar_bytes=$(du -sb "$quar/" 2>/dev/null | cut -f1) || true
 fi
 used_gb=$(awk -v s="$used_bytes" -v q="${quar_bytes:-0}" 'BEGIN { printf "%.1f", (s + q) / 1e9 }')
 # Free space lost since the last history.log line, minus what storage and the quarantine grew,
 # is what something else on the disk took. A line older than DISK_DROP_BASELINE_DAYS, or
-# written before these fields existed, is skipped.
+# written before these fields existed, is skipped, and so is one under another cap on storage,
+# which moves free space with nothing taking it. A line with no cap_gb predates caps: 0.
 last_hist=$(grep -v '^#' "$AUDIT_DIR/history.log" 2>/dev/null | tail -1) || true
 prev_free=$(grep -oE 'free_gb=[0-9.]+' <<<"$last_hist" | cut -d= -f2) || true
 prev_used=$(grep -oE 'used_gb=[0-9.]+' <<<"$last_hist" | cut -d= -f2) || true
+prev_cap=$(grep -oE 'cap_gb=[0-9.]+' <<<"$last_hist" | cut -d= -f2) || true
+cap_gb=$(awk -v c="${cap_from:+$cap_limit}" 'BEGIN { printf "%.1f", c / 1e9 }')
 prev_ts=${last_hist%%$'\t'*}
 prev_at=$(date -u -d "$prev_ts" +%s 2>/dev/null) || prev_at=0
 if [ "$DISK_AWARE" = 1 ] && [ -n "$prev_free" ] && [ -n "$prev_used" ] \
-   && [ "$prev_at" -ge $(( now - DISK_DROP_BASELINE_DAYS*86400 )) ]; then
+   && [ "${prev_cap:-0.0}" = "$cap_gb" ] && [ "$prev_at" -ge $(( now - DISK_DROP_BASELINE_DAYS*86400 )) ]; then
   elsewhere_gb=$(awk -v pf="$prev_free" -v f="$free_gb" -v pu="$prev_used" -v u="$used_gb" \
                    'BEGIN { printf "%.1f", (pf - f) - (u - pu) }')
   if awk -v e="$elsewhere_gb" -v w="$DISK_DROP_WARN_GB" 'BEGIN { exit !(e > w) }'; then
@@ -5253,7 +5436,7 @@ if [ "$DISK_AWARE" = 1 ] && [ "$space_rules" = 1 ]; then
                   'BEGIN { printf "%.0f", r + t * m / 100 }')
   quar_window=0
   if [ "$QUARANTINE" = 1 ] && [ -d "$quar" ] \
-     && [ "$(stat -L -c %d "$quar")" = "$(stat -L -c %d "$STORAGE")" ]; then
+     && in_storage_space "$quar"; then
     quar_window=$(quar_in_window | xargs -r -d '\n' du -sb 2>/dev/null \
                     | awk '{ s += $1 } END { printf "%.0f", s }') || true
   fi
@@ -6577,14 +6760,15 @@ fi
 add_header "$AUDIT_DIR/history.log" \
   "One line per applying run that went ahead with its plan: when, repos pruned, GiB moved" \
   "out of storage, quarantine on or off, disk pressure, the name of that run's own log, and free" \
-  "space and what storage and the quarantine held on that disk when it started. Unattended" \
-  "runs read it to learn what each rule usually prunes." \
+  "space, what storage and the quarantine held on that disk, and any cap on storage, when it" \
+  "started." \
+  "Unattended runs read it to learn what each rule usually prunes." \
   || echo "# WARN could not add a header to $AUDIT_DIR/history.log." >&2
 hist_fmt='%s\tdeleted=%s\treclaimed_gib=%s\tquarantine=%s\tpressure=%s%%\taudit=%s'
-hist_fmt+='\tfree_gb=%s\tused_gb=%s\n'
+hist_fmt+='\tfree_gb=%s\tused_gb=%s\tcap_gb=%s\n'
 printf "$hist_fmt" \
   "$run_ts" "$deleted" "$gone_gib" "$([ "$QUARANTINE" = 1 ] && echo on || echo off)" \
-  "$press_pct" "$(basename "$audit")" "$free_gb" "$used_gb" \
+  "$press_pct" "$(basename "$audit")" "$free_gb" "$used_gb" "$cap_gb" \
   >> "$AUDIT_DIR/history.log"
 
 # The GiB figure is what leaves storage. Under quarantine it is not free space yet, so

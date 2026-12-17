@@ -241,6 +241,8 @@ The run's output header prints the live pressure and the effective thresholds. P
 
 Under pressure, the size (B) and stale (C) rules prune their biggest repos first and stop once free space would be `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above the relaxed threshold.
 
+A btrfs quota on storage's subvolume counts as the disk (needs `btrfs-progs`). For any other cap `df` does not show, such as a user quota, set `STORAGE_LIMIT_GB`.
+
 ## Safety and recovery
 
 - **Dry run by default.** Nothing is pruned, and nothing on the deny list is blocked, without `--apply`. A peer or identity that the parasite-peer (G) or malware (H) rule named is blocked only under `--block-peers`.
@@ -423,6 +425,7 @@ Every setting is an environment variable. Defaults shown.
 | `DISK_AWARE`                               | `1`         | `0` turns off [disk pressure](#disk-pressure) and every check of free space: thresholds keep their relaxed values as the disk fills, and the size (B) and stale (C) rules prune at any free space |
 | `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above the larger of these free: no pressure. The GB default is smaller on a disk under 250 GiB ([more](#disk-pressure)) |
 | `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At/below `min()` of these: full pressure         |
+| `STORAGE_LIMIT_GB`                         | unset       | Treat storage's disk as this many GB, for a quota `df` does not show. Under a user quota, subtract what else that user keeps |
 | `PRUNE_TARGET_MARGIN_PCT`                  | `5`         | How far above the relaxed threshold, in percent of the disk, the size (B) and stale (C) rules free space under pressure before they stop |
 | `*_AGG`, e.g. `STALE_YEARS_DAYS_AGG`       | per knob    | Full-pressure endpoint for each knob that scales (defaults in the script, next to the knob) |
 

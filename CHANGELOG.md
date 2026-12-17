@@ -4,8 +4,14 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Added
+
+- **`STORAGE_LIMIT_GB` sets the disk size for a quota `df` does not show**, such as a user quota ([details](./README.md#disk-pressure)).
+
 ### Fixed
 
+- **A btrfs quota on storage now counts as the disk** ([details](./README.md#disk-pressure)). The size (B) and stale (C) rules used to stay idle while the quota filled, since `df` does not show it. Needs `btrfs-progs`. Thanks to justarandomgeek for the report.
+- **On btrfs, quarantine copies due for deletion count as free space when storage is its own subvolume without a quota**, so a run no longer prunes for space the quarantine is about to free.
 - **The node no longer keeps announcing pruned repos to its peers** ([details](./README.md#safety-and-recovery)). A node whose default seeding policy is `allow` used to list them for good. On a seed of more than 2,973 repos, the most one announcement can name, they also took up room meant for the repos it does have. The next `--apply` also clears those that earlier releases left behind. Needs `sqlite3`.
 
 ## [0.9.1] - 2026-12-10

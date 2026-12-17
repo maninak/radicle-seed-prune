@@ -41,6 +41,7 @@
           openssl
           util-linux # flock
           sqlite
+          btrfs-progs # a btrfs quota on storage
         ];
     in
     {

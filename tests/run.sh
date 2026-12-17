@@ -2451,22 +2451,25 @@ calm_disk="DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_P
 calm_disk="$calm_disk PRESSURE_CRIT_GB=0 RULES=AB"
 mkdir -p "$AUDIT_DIR"
 fresh=$(date -u -d "2 days ago" +%Y-%m-%dT%H:%M:%SZ)
-printf '%s\tdeleted=0\tfree_gb=99999.0\tused_gb=0.0\taudit=x.log\n' "$fresh" \
-  > "$AUDIT_DIR/history.log"
+line=$'deleted=0\tused_gb=0.0\taudit=x.log'
+printf '%s\t%s\tfree_gb=99999.0\n' "$fresh" "$line" > "$AUDIT_DIR/history.log"
 dropped=$(env $calm_disk "$SCRIPT" 2>&1)
-printf '%s\tdeleted=0\tfree_gb=0.0\tused_gb=0.0\taudit=x.log\n' "$fresh" \
-  > "$AUDIT_DIR/history.log"
+printf '%s\t%s\tfree_gb=0.0\n' "$fresh" "$line" > "$AUDIT_DIR/history.log"
 steady=$(env $calm_disk "$SCRIPT" 2>&1)
 # A month-old line is no baseline: logs and caches outside storage grow that much on their own.
-printf '%s\tdeleted=0\tfree_gb=99999.0\tused_gb=0.0\taudit=x.log\n' \
-  "$(date -u -d "30 days ago" +%Y-%m-%dT%H:%M:%SZ)" > "$AUDIT_DIR/history.log"
+printf '%s\t%s\tfree_gb=99999.0\n' \
+  "$(date -u -d "30 days ago" +%Y-%m-%dT%H:%M:%SZ)" "$line" > "$AUDIT_DIR/history.log"
 stale=$(env $calm_disk "$SCRIPT" 2>&1)
+# Nor is a line read under another cap on storage.
+printf '%s\t%s\tfree_gb=99999.0\tcap_gb=1.0\n' "$fresh" "$line" > "$AUDIT_DIR/history.log"
+resized=$(env $calm_disk "$SCRIPT" 2>&1)
 env $calm_disk "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
 { grep -q "WARN free space fell from 99999.0 to .* since $fresh," <<<"$dropped" \
   && ! grep -q 'WARN free space fell' <<<"$steady" \
   && ! grep -q 'WARN free space fell' <<<"$stale" \
+  && ! grep -q 'WARN free space fell' <<<"$resized" \
   && tail -1 "$AUDIT_DIR/history.log" \
-     | grep -qE $'\taudit=prune-[^\t]+\tfree_gb=[0-9.]+\tused_gb=[0-9.]+$'; } \
+     | grep -qE $'\taudit=prune-[^\t]+\tfree_gb=[0-9.]+\tused_gb=[0-9.]+\tcap_gb=[0-9.]+$'; } \
   && ok "a run records free space and warns when something outside storage took it" \
   || no "free space that left from outside storage went unrecorded or unwarned"
 # Rule B waited in that run. If its log said B was on, the ratchet would read the week as B
@@ -2557,6 +2560,52 @@ out=$(env -u DISK_AWARE -u ABS_SIZE_FLOOR_MB -u MEDIA_MIN_BYTES -u RULES \
   && ! grep -q 'ABORT' <<<"$out"; } \
   && ok "on a 30 GB disk at defaults, rules B and C stop at 7.5 GB free" \
   || no "the defaults misread a 30 GB disk: $(grep -m1 '^# disk' <<<"$out")"
+
+# --- a cap on storage below its filesystem --- The fake df shows a 1 TB disk with 900 GB free,
+# so rule B waits. A btrfs quota of 10 MB on storage's subvolume with 9 MB used leaves 1 MB,
+# under the 2 MB relaxed threshold, so B prunes, whether it limits the bytes the subvolume
+# refers to or only those it holds alone. Counters that need a rescan are not read. A 1
+# GB STORAGE_LIMIT_GB with the relaxed threshold at all of it puts any used byte under it,
+# where df's 100% free does not.
+build_fixture; assert_isolated
+fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "fake 976562500 97656250 878906250 10% /"' > "$fakedf/df"
+printf '#!/bin/sh\necho 257\n' > "$fakedf/btrfs"
+chmod +x "$fakedf/df" "$fakedf/btrfs"
+sysfs="$ROOT/sysfs"; group="$sysfs/fsid/qgroups/0_257"
+mkdir -p "$sysfs/fsid/devices/fake" "$group"
+echo 0 > "$sysfs/fsid/qgroups/inconsistent"
+echo 1 > "$group/limit_flags"
+echo 10000000 > "$group/max_referenced"; echo 9000000 > "$group/referenced"
+echo 0 > "$group/max_exclusive"; echo 9000000 > "$group/exclusive"
+small="DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0"
+small="$small PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB=1 ABS_SIZE_FLOOR_MB_AGG=1 RULES=B"
+roomy=$(env PATH="$fakedf:$PATH" $small "$SCRIPT" 2>&1)
+quota=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" $small "$SCRIPT" 2>&1)
+echo 2 > "$group/limit_flags"; echo 0 > "$group/max_referenced"
+echo 10000000 > "$group/max_exclusive"
+exclusive=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" $small "$SCRIPT" 2>&1)
+echo 1 > "$sysfs/fsid/qgroups/inconsistent"
+stale=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" $small "$SCRIPT" 2>&1)
+{ grep -q 'B size .*idle: no disk pressure$' <<<"$roomy" \
+  && grep -qE '^zbig2 .* size-outlier ' <<<"$quota" \
+  && grep -qE '^zbig2 .* size-outlier ' <<<"$exclusive" \
+  && grep -q '^# disk .* of a 0.0 GB btrfs quota' <<<"$quota" \
+  && grep -q 'B size .*idle: no disk pressure$' <<<"$stale" \
+  && grep -q 'WARN btrfs quotas .* need a rescan' <<<"$stale"; } \
+  && ok "free space comes from a btrfs quota on storage, unless its counters need a rescan" \
+  || no "a btrfs quota on storage was not read, or read while it needed a rescan"
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "fake 97656250 0 97656250 0% /"' > "$fakedf/df"
+small="$small PRESSURE_RELAX_PCT=100"
+full=$(env PATH="$fakedf:$PATH" $small "$SCRIPT" 2>&1)
+capped=$(env PATH="$fakedf:$PATH" $small STORAGE_LIMIT_GB=1 "$SCRIPT" 2>&1)
+{ grep -q 'B size .*idle: no disk pressure$' <<<"$full" \
+  && grep -qE '^zbig2 .* size-outlier ' <<<"$capped" \
+  && grep -q '^# disk .* of STORAGE_LIMIT_GB=1 ' <<<"$capped"; } \
+  && ok "STORAGE_LIMIT_GB caps the disk free space is read from" \
+  || no "STORAGE_LIMIT_GB was not read as the disk"
 
 # A caught-up seed has an empty plan every week, so the purge runs then too, or quarantined
 # disk never comes back.
