@@ -39,41 +39,33 @@ sudo install -m 755 rad-prune /usr/local/bin/rad-prune &&
 rm rad-prune
 ```
 
+### Requirements
+
+- `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, `flock`, glibc's `iconv` and coreutils on `PATH`.
+- OpenSSL 3 for the media (F) and malware (H) rules, and `gzip` for the media rule (F). `openssl version` shows which OpenSSL you have; Debian 12, Ubuntu 22.04 and later ship 3.
+- Optional: `sqlite3`, to stop a node whose default seeding policy is `allow` announcing repos that were pruned ([more](#safety-and-recovery)), and to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
+- Optional: `btrfs-progs`, to read a btrfs quota on storage ([more](#disk-pressure)).
+
+Run it as the user that owns the Radicle home you want pruned, or set `RAD_HOME` to that home.
+
 ### NixOS
 
 A NixOS module with a daily timer, using the `rad` of `services.radicle`. Each run is a dry run until you set `apply` or `recommended`, and `journalctl -u rad-prune` shows the plan.
 
 ```nix
-{
-  inputs.rad-prune.url = "github:maninak/radicle-seed-prune/v0.9.1"; # a release tag. Change it to upgrade
+# A release tag. Change it to upgrade
+inputs.rad-prune.url = "github:maninak/radicle-seed-prune/v0.10.0";
 
-  outputs = { nixpkgs, rad-prune, ... }: {
-    nixosConfigurations.seed = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      modules = [
-        rad-prune.nixosModules.default
-        {
-          services.radicle.prune = {
-            enable = true;
-            # recommended = true;  # once a few plans in `journalctl -u rad-prune` look right and block no one you would keep
-          };
-        }
-      ];
-    };
-  };
+# In your nixosSystem's modules:
+rad-prune.nixosModules.default
+{
+  services.radicle.prune.enable = true;
+  # Once a few plans look right and block nothing you want to keep:
+  # services.radicle.prune.recommended = true;
 }
 ```
 
-Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.9.1` runs it with the `rad` on your `PATH`.
-
-### Requirements
-
-- `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, `flock`, glibc's `iconv` and coreutils on `PATH`.
-- OpenSSL 3 for the media (F) and malware (H) rules, and `gzip` for the media rule (F). `openssl version` shows which OpenSSL you have; Debian 12, Ubuntu 22.04 and later ship 3.
-- Optional: `sqlite3`, to stop the node announcing repos that were pruned ([more](#safety-and-recovery)), and to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
-- Optional: `btrfs-progs`, to read a btrfs quota on storage ([more](#disk-pressure)).
-
-Run it as the user that owns the Radicle home you want pruned, or set `RAD_HOME` to that home.
+Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`. Without NixOS, `nix run github:maninak/radicle-seed-prune/v0.10.0` runs it with the `rad` on your `PATH`.
 
 ## Usage
 
@@ -264,11 +256,11 @@ rad block  <rid>                              # set an explicit block, so defaul
 mv <storage>/<rid> <audit>/quarantine/<rid>   # out of storage, still on disk
 ```
 
-The node keeps running during a prune. After a large first run, `sudo systemctl restart radicle-node` clears a stale "inventory announce limit" warning; `--restart-node` runs that restart for you, if the run has the rights to. Each `--apply` run also takes the pruned repos off the list the node announces to its peers, which needs `sqlite3` on a node whose default seeding policy is `allow`.
+The node keeps running during a prune. After a large first run, `sudo systemctl restart radicle-node` clears a stale "inventory announce limit" warning; `--restart-node` runs that restart for you, if the run has the rights to. Each `--apply` run also takes the pruned repos off the list the node announces to its peers.
 
 ### Quarantine
 
-A pruned repo moves to `$AUDIT_DIR/quarantine/<rid>` instead of being deleted, and can be restored for `QUARANTINE_DAYS` (7) days. After that, the next `--apply` run that goes ahead (past the runaway caps and the prompt) deletes it for good, even if that run prunes nothing itself. At or under the critical free-space threshold, such a run empties the whole quarantine if that gives storage room, so not when the quarantine is on another disk, or outside a full quota on storage. No `--apply` run, `quarantine purge` or `quarantine delete --all` deletes a repo listed in `keep.txt` from the quarantine, even at the critical threshold ([more](#blocks-the-tool-lifts-on-its-own)). `QUARANTINE=0` deletes outright and keeps nothing.
+A pruned repo moves to `$AUDIT_DIR/quarantine/<rid>` instead of being deleted, and can be restored for `QUARANTINE_DAYS` (7) days. After that, the next `--apply` run that goes ahead (past the runaway caps and the prompt) deletes it for good, even if that run prunes nothing itself. At or under the critical free-space threshold, such a run empties the whole quarantine if that gives storage room. A quarantine on another disk, or outside a full quota on storage, keeps its copies. No `--apply` run, `quarantine purge` or `quarantine delete --all` deletes a repo listed in `keep.txt` from the quarantine, even at the critical threshold ([more](#blocks-the-tool-lifts-on-its-own)). `QUARANTINE=0` deletes outright and keeps nothing.
 
 Deleting a quarantined repo by hand (`rm -rf`) is safe at any time and only costs the ability to restore it.
 

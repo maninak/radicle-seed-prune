@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-17
 
 ### Added
 
@@ -10,21 +10,21 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Changed
 
-- **At the critical free-space threshold, a run no longer empties a quarantine on another disk or outside a full quota on storage**, since deleting it gives storage no room.
+- **At the critical free-space threshold, a run empties the quarantine only if that gives storage room.** A quarantine on another disk, or outside a full quota on storage, keeps its copies.
 
 ### Fixed
 
 - **A btrfs quota on storage now counts as the disk** ([details](./README.md#disk-pressure)). The size (B) and stale (C) rules used to stay idle while the quota filled. Needs `btrfs-progs` and Linux 6.1 or later. Thanks to justarandomgeek for the report.
 - **On btrfs, quarantine copies due for deletion count as free space when storage is its own subvolume without a quota**, so a run no longer prunes for space the quarantine is about to free.
-- **The node no longer keeps announcing pruned repos to its peers** ([details](./README.md#safety-and-recovery)). A node whose default seeding policy is `allow` used to list them for good, and on a seed of over 2,973 repos they took room in its announcements from repos it has. The next `--apply` also clears those that earlier releases left behind. Needs `sqlite3`.
+- **The node no longer keeps announcing pruned repos to its peers** ([details](./README.md#safety-and-recovery)). A node whose default seeding policy is `allow` used to list them for good, and on a big seed crowded out repos it has. The next `--apply` also clears those that earlier releases left behind. Needs `sqlite3`.
 - **After the automatic undo brings repos back from the quarantine, the run says to restart the node**, which announces them only once it restarts.
 - **A run no longer says repos are "left for a later run" when the size (B) and stale (C) rules pruned none.**
-- **A dry run during a scheduled `--apply` can no longer leave a cache that a later run prunes on.** One run at a time uses the scan cache. Another run meanwhile reads every repo, without waiting.
+- **A dry run with other settings, made while a scheduled `--apply` runs, can no longer leave its verdicts in the scan cache for a later run to prune on.** One run at a time uses the scan cache. Another run meanwhile reads every repo, without waiting.
 - **A repo can no longer dodge the junk-name (A), spam-batch (D) and malware (H) rules with a line break and its own id in its description.** Such a repo is now named from its identity document.
 
 ### Removed
 
-- **`--apply` no longer lifts the blocks 0.8.0 set out to lift**, on repos that releases before 0.8.0 pruned with the size (B) and stale (C) rules, as media over 512 KiB (F), or as older projects with junk names (A). A seed upgrading straight from 0.7.x keeps those repos blocked. `rad unseed <rid>`, then `rad seed <rid>`, brings one back.
+- **`--apply` no longer lifts the blocks 0.8.0 set out to lift.** Those are repos that releases before 0.8.0 pruned with the size (B) and stale (C) rules or as media over 512 KiB (F), and 65 projects radicle.at pruned with the junk-name rule (A). A seed that has not lifted them all yet, such as one upgrading straight from 0.7.x or one under disk pressure, keeps the rest blocked. `rad unseed <rid>`, then `rad seed <rid>`, brings one back.
 
 ## [0.9.1] - 2026-12-10
 
