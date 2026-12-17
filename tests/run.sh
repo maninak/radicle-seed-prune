@@ -2403,6 +2403,27 @@ DISK_AWARE=0 RULES=G MEDIA_MIN_BYTES=999999999 "${NOTTY[@]}" "$SCRIPT" \
   && ok "a cold start drops the keys of the rules it does not run, not just its own" \
   || no "a rule that sat out a cold run kept keys measured under the settings that changed"
 
+# A run with other settings that writes the cache while another uses it leaves its verdicts
+# under the other's fingerprint, so a run that finds the cache locked must leave it untouched.
+build_fixture; assert_isolated
+CACHEDIR="$RSP_HOME/prune-audit/cache"
+if command -v flock >/dev/null 2>&1; then
+  DISK_AWARE=0 run >/dev/null
+  cp "$CACHEDIR/fingerprint" "$ROOT/fp-before"; cp "$CACHEDIR/keys-media" "$ROOT/keys-before"
+  exec 8>> "$CACHEDIR/lock"; flock -n 8
+  out=$(DISK_AWARE=0 MEDIA_MIN_BYTES=999999999 "${NOTTY[@]}" "$SCRIPT" </dev/null 2>&1); rc=$?
+  aout=$(DISK_AWARE=0 "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null 2>&1); arc=$?
+  exec 8>&-
+  { [ "$rc" = 0 ] && grep -qF "another rad prune run holds $CACHEDIR/lock" <<<"$out" \
+      && [ "$arc" = 0 ] && grep -qF "another rad prune run holds $CACHEDIR/lock" <<<"$aout" \
+      && cmp -s "$ROOT/fp-before" "$CACHEDIR/fingerprint" \
+      && cmp -s "$ROOT/keys-before" "$CACHEDIR/keys-media"; } \
+    && ok "a run that finds the cache in use reads every repo and leaves the cache untouched" \
+    || no "a run wrote the cache while another held it, or stopped (rc=$rc, --apply rc=$arc)"
+else
+  skip "the cache lock (flock is not installed)"
+fi
+
 # STORAGE is operator-supplied and the already-answered list is built from it. A '#' in it ends
 # sed's delimiter, re-walking every repo and pasting its cached rows beside fresh ones.
 build_fixture; assert_isolated

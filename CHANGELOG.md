@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format is based on 
 - **The node no longer keeps announcing pruned repos to its peers** ([details](./README.md#safety-and-recovery)). A node whose default seeding policy is `allow` used to list them for good. On a seed of more than 2,973 repos, the most one announcement can name, they also took up room meant for the repos it does have. The next `--apply` also clears those that earlier releases left behind. Needs `sqlite3`.
 - **A repo the automatic undo brings back from the quarantine now comes with a reminder to restart the node.** The line `quarantine restore` already prints shows after the undo too. The node still announces such a repo only after it restarts, and until now nothing said so.
 - **A run no longer says repos are "left for a later run" when it pruned none for space.** The line now shows only when the size (B) or stale (C) rule pruned some repos and stopped at the target. It used to show over an empty plan too, when free space and the quarantine already reached the target.
+- **A dry run with other settings during a scheduled `--apply` can no longer leave a cache that a later run trusts.** Only one run at a time now uses the scan cache, and a run that finds it in use reads every repo and says so, without waiting. A later run could reuse what such a dry run had read under its own settings, and prune on it.
 
 ## [0.9.1] - 2026-12-10
 

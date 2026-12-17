@@ -3719,6 +3719,34 @@ fingerprint=$( { sha1sum < "$SELF"
                  for k in $knobs; do printf '%s=%s\n' "$k" "${!k-}"; done; } \
                | sha1sum | cut -c1-40 )
 
+# One run at a time uses the cache, because a run with other settings writing it meanwhile
+# leaves its verdicts under the other run's fingerprint, where that run or the next reuses them.
+# A run that finds the cache in use reads every repo and leaves the cache alone. It never
+# waits, so a dry run cannot hold up a scheduled --apply. The open fd $cache_lock_fd holds it.
+if [ "$CACHE" = 1 ]; then
+  cache_lock="$CACHE_DIR/lock"
+  cache_lock_rc=0
+  if ! command -v flock >/dev/null 2>&1; then
+    CACHE=0
+    echo "# WARN cache off, so every repo is read (flock is not installed to keep other runs" \
+         "out of the cache)" >&2
+  elif ! { mkdir -p "$CACHE_DIR" && exec {cache_lock_fd}>> "$cache_lock"; } 2>/dev/null; then
+    CACHE=0
+    echo "# WARN cache off, so every repo is read (cannot open $cache_lock)" >&2
+  else
+    # flock exits 75 only when another process holds the lock.
+    cache_lock_err=$(flock -n -E 75 "$cache_lock_fd" 2>&1) || cache_lock_rc=$?
+    if [ "$cache_lock_rc" = 75 ]; then
+      CACHE=0
+      echo "# cache  off, so every repo is read (another rad prune run holds $cache_lock)" >&2
+    elif [ "$cache_lock_rc" != 0 ]; then
+      CACHE=0
+      echo "# WARN cache off, so every repo is read (cannot lock $cache_lock:" \
+           "$cache_lock_err)" >&2
+    fi
+  fi
+fi
+
 cache_ok=0
 if [ "$CACHE" = 1 ]; then
   [ "$(cat "$CACHE_DIR/fingerprint" 2>/dev/null)" = "$fingerprint" ] && cache_ok=1
@@ -3796,15 +3824,14 @@ cache_reuse() {   # $1 = stream name, $2 = field holding the rid, $3 = rule whos
 # A failed data write is recorded so the key write below can refuse. Otherwise the keys certify
 # rows the data file never got, and the next run reuses a stale measurement. AUDIT_DIR defaults
 # to storage's filesystem, which is filling when this runs, so the big data write can hit
-# ENOSPC while the small key write fits. Temp files carry the pid, since a dry run takes no
-# lock and may write the cache while --apply does.
+# ENOSPC while the small key write fits.
 cache_failed=""
 cache_save() {                      # $1 = stream name, $2 = file holding this run's version
   [ "$CACHE" = 1 ] || return 0
   mkdir -p "$CACHE_DIR" 2>/dev/null || { cache_failed="$cache_failed $1"; return 0; }
-  cat "$2" > "$CACHE_DIR/$1.new.$$" 2>/dev/null && mv "$CACHE_DIR/$1.new.$$" "$CACHE_DIR/$1" \
+  cat "$2" > "$CACHE_DIR/$1.new" 2>/dev/null && mv "$CACHE_DIR/$1.new" "$CACHE_DIR/$1" \
     || { cache_failed="$cache_failed $1"
-         rm -f "$CACHE_DIR/$1.new.$$" 2>/dev/null
+         rm -f "$CACHE_DIR/$1.new" 2>/dev/null
          echo "# WARN could not write the run cache at $CACHE_DIR" >&2; }
 }
 cache_save_keys() {                 # $1 = rule's cache name, $2 = rids it answered for
@@ -3819,9 +3846,9 @@ cache_save_keys() {                 # $1 = rule's cache name, $2 = rids it answe
   mkdir -p "$CACHE_DIR" 2>/dev/null || return 0
   awk -F'\t' -v ans="$2" 'FILENAME == ans { a[$0] = 1; next } ($1 in a)' \
       "$2" "$tmp/keys" \
-    > "$CACHE_DIR/keys-$1.new.$$" 2>/dev/null \
-    && mv "$CACHE_DIR/keys-$1.new.$$" "$CACHE_DIR/keys-$1" \
-    || { rm -f "$CACHE_DIR/keys-$1.new.$$" 2>/dev/null
+    > "$CACHE_DIR/keys-$1.new" 2>/dev/null \
+    && mv "$CACHE_DIR/keys-$1.new" "$CACHE_DIR/keys-$1" \
+    || { rm -f "$CACHE_DIR/keys-$1.new" 2>/dev/null
          echo "# WARN could not write the run cache at $CACHE_DIR" >&2; return 0; }
 }
 

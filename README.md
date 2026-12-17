@@ -68,7 +68,7 @@ Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`
 
 ### Requirements
 
-- `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, glibc's `iconv` and coreutils on `PATH`.
+- `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, `flock`, glibc's `iconv` and coreutils on `PATH`.
 - OpenSSL 3 for the media (F) and malware (H) rules, and `gzip` for the media rule (F). `openssl version` shows which OpenSSL you have; Debian 12, Ubuntu 22.04 and later ship 3.
 - Optional: `sqlite3`, to stop the node announcing repos that were pruned ([more](#safety-and-recovery)), and to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
 
@@ -461,7 +461,7 @@ Anything this tool does is written to `$RAD_HOME/prune-audit/` (default `~/.radi
 - **`keep.txt`**: repos never pruned ([more](#quarantine)).
 - **`deny.txt`**: repos and identities to prune and block on sight ([more](#deny-list)). The tool only reads it. The audit log names the entry each repo was pruned for on a `# denied:` line, and records each new block of an identity, or of a repo not yet fetched, on a `blocked-denied` line.
 - **`deny-files.tsv`**: files whose copies are pruned too ([more](#copies-of-denied-files)). The tool only reads it. The audit log says how much of each copy was listed files, and from which source, on a `# denied-copy:` line.
-- **`cache/`**: what the media (F) and parasite-peer (G) rules, and the search for copies of denied files, last read out of each repo. Safe to delete at any time; the next run reads everything again.
+- **`cache/`**: what the media (F) and parasite-peer (G) rules, and the search for copies of denied files, last read out of each repo. Safe to delete while no run is going. The next run reads everything again.
 - **`history.log`**: one line per applied run that went ahead with its plan: its totals, disk pressure, free space, and the name of its audit log. An unattended run reads the logs named here to learn what each rule usually prunes.
 - **`cron.log`**: with the cron recipe above, the full console output of every run.
 - **`first-seen.tsv`**: when this seed first saw each repo. The spam-batch (D) and media (F) rules read it as a repo's creation date, and the search for copies of denied files reads it to tell which repo held a listed file first. Written by every run, dry or not, except `rad prune check-mine`.
