@@ -5451,7 +5451,10 @@ if [ "$DISK_AWARE" = 1 ] && [ "$space_rules" = 1 ]; then
     "$tmp/plan.sorted" "$tmp/plan.sorted" > "$tmp/plan.target"
   mv "$tmp/plan.target" "$tmp/plan.sorted"
 fi
-if [ -s "$tmp/bc-waiting" ]; then
+# Say so only when B or C pruned something and stopped at the target. A plan with none of their
+# repos, since free space and the quarantine already reach it, did not stop short.
+nspace_planned=$(awk -F'\t' '$5 == "size-outlier" || $5 == "stale"' "$tmp/plan.sorted" | wc -l)
+if [ -s "$tmp/bc-waiting" ] && [ "$nspace_planned" -gt 0 ]; then
   nwaiting=$(wc -l < "$tmp/bc-waiting")
   awk -F'\t' -v n="$nwaiting" -v t="$target_free" -v q="${quar_window:-0}" '{ s += $2 } END {
       printf "# The size (B) and stale (C) rules stop at %.1f GB free, the relaxed threshold" \

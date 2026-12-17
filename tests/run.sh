@@ -2536,7 +2536,7 @@ rm "$STORAGE/zjunk1/objects/pack/filler"
 mkdir -p "$RSP_HOME/prune-audit/quarantine/zrecentq"
 head -c 1500000 /dev/urandom > "$RSP_HOME/prune-audit/quarantine/zrecentq/pack"
 pending=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_PCT=0 "$SCRIPT" 2>&1)
-{ ! has "$pending" "zbig2" && grep -q 'GB of quarantine copies count as freed' <<<"$pending"; } \
+{ ! has "$pending" "zbig2" && ! grep -q 'are left for a later run' <<<"$pending"; } \
   && ok "a copy still in the quarantine counts toward the target, so a second run prunes no more for it" \
   || no "rules B and C pruned again for space the quarantine is about to free"
 
