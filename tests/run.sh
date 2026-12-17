@@ -328,7 +328,8 @@ build_fixture(){
 # the thresholds tests sit near. RSP_FIXTURE_CACHE=0 turns it off.
 cached_template(){
   local key dir staging old
-  key=$( { sed -n '1,/^# ---- end of header/p' "$0"; cat "$HERE/rad-stub"; } \
+  # By its absolute path, since the fixture build cds away from where the suite started.
+  key=$( { sed -n '1,/^# ---- end of header/p' "$HERE/${0##*/}"; cat "$HERE/rad-stub"; } \
          | sha1sum | cut -c1-12 )
   dir="${TMPDIR:-/tmp}/rsp-fixture-$(id -u)-$key"      # never another user's, on a shared /tmp
   if [ -d "$dir" ] && [ -z "$(find "$dir" -maxdepth 0 -mmin +60)" ]; then
