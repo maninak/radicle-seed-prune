@@ -690,6 +690,21 @@ undo_row(){ printf '%s\t%s\t1\t400\t%s\tpast\t0\t\n' "$1" "$2" "$3"; }
 undo_block(){ local r; for r in "$@"; do echo "block rad:$r" >> "$RSP_HOME/.stub_policy"; done; }
 # The state unprune-plan.tsv gives repo $1, or nothing when it has no row.
 undo_state(){ awk -F'\t' -v r="$1" '$1 == r { print $2 }' "$AUDIT_DIR/last-run/unprune-plan.tsv"; }
+# rad ls reads the identity document, so a description changed for rad ls changes there too.
+# Committed at the document's own date, or the repo turns active and too young for rule D.
+redescribe(){   # $1 = rid, $2 = its new description
+  local d="$STORAGE/$1" w ts; w=$(mktemp -d -p "$ROOT")
+  ts=$(GIT_DIR="$d" git log -1 --format=%ct refs/rad/id)
+  git -C "$w" init -q -b master
+  git -C "$w" fetch -q "$d" refs/rad/id && git -C "$w" reset -q --hard FETCH_HEAD
+  jq -c --arg s "$2" '.payload["xyz.radicle.project"].description = $s' \
+    "$w/embeds/radicle.json" > "$w/doc"
+  mv "$w/doc" "$w/embeds/radicle.json"
+  GIT_COMMITTER_DATE="@$ts +0000" git -C "$w" -c user.email=a@b -c user.name=a \
+    commit -qam 'describe' --date="@$ts +0000"
+  git -C "$w" push -q --force "$d" master:refs/rad/id
+  rm -rf "$w"
+}
 
 summary(){
   [ -n "${ROOT:-}" ] && rm -rf "$ROOT" 2>/dev/null
@@ -2703,9 +2718,10 @@ for r in zfakeone zfaketwo zfakethree zfakefour; do
 done
 rows+="\n| tail rad:zfakefive public abc1234 z"
 forge "$rows" zspam1=Alpha zspam2=Beta zspam3=Gamma
+redescribe zspam1 Alpha; redescribe zspam2 Beta; redescribe zspam3 Gamma
 out=$("$SCRIPT" 2>&1)
 { ! grep -qE "^zcode7 " <<<"$out" \
-  && grep -qF "listed 4 repo(s) twice, such as rad:zcode7 rad:zspam1 rad:zspam2." <<<"$out" \
+  && grep -qF "listed 4 repo(s) twice that are named from their identity document" <<<"$out" \
   && grep -qF "listed 5 repo(s) that are not in storage, such as" <<<"$out"; } \
   && ok "a line break in a description cannot give another repo a name" \
   || no "a description forged a row that put zcode7 in the plan"
@@ -2727,6 +2743,40 @@ out=$(SPAM_MIN_BATCH=13 "$SCRIPT" 2>&1)   # the flatten batch is 12 members
 ! grep -qE "^zspam[1-9] .*spam-batch" <<<"$out" \
   && ok "a forged row does not count towards the size a batch needs" \
   || no "a forged row made a batch one member short big enough"
+
+# A repo listed twice is named from its identity document, so a description forging a row for
+# it cannot hide it from the rules that read names. One whose document cannot be read stays
+# unnamed, whatever name its forged row gives it. zjunk1's description is empty, which splits
+# into no lines.
+build_fixture; assert_isolated
+redescribe zjunk1 ""
+awk -F'\t' -v OFS='\t' '$1 == "zjunk1" { $8 = "" } { print }' "$RSP_MANIFEST" \
+  > "$RSP_MANIFEST.new" && mv "$RSP_MANIFEST.new" "$RSP_MANIFEST"
+sed -i 's/^\(zbatchodd\t.*\t\)one of a kind$/\1x\\n| real-looking rad:zjunk1 public abc1234 y |'\
+'\\n| test-forged rad:ztwoyr3 public abc1234 y/' "$RSP_MANIFEST"
+GIT_DIR="$STORAGE/ztwoyr3" git update-ref refs/rad/id refs/heads/master
+out=$("$SCRIPT" 2>&1)
+{ grep -qE "^zjunk1 .*junk-name" <<<"$out" && ! grep -qE "^ztwoyr3 .*junk-name" <<<"$out" \
+    && grep -qF "listed 1 repo(s) twice, such as rad:ztwoyr3." <<<"$out"; } \
+  && ok "a repo listed twice is named from its identity document, or left unnamed" \
+  || no "a twice-listed repo went unnamed though its document was readable, or took a forged name"
+# Each member of a batch forging a row for its own rid lists twice, and its document holds the
+# forged row after a line break, so only the first line of the description may count. A word
+# per member makes the forged rows differ, as real rids do.
+word=(- gyroscope barometer thermometer altimeter magnetometer hygrometer photodiode
+      tachometer voltmeter)
+for i in 1 2 3 4 5 6 7 8 9; do
+  forged="| x rad:zspam$i public abc1234 ${word[$i]}"
+  redescribe "zspam$i" "Flatten a nested array. Variant $i."$'\n'"$forged"
+  FORGED=$forged awk -F'\t' -v OFS='\t' -v r="zspam$i" \
+    '$1 == r { $8 = $8 "\\n" ENVIRON["FORGED"] } { print }' \
+    "$RSP_MANIFEST" > "$RSP_MANIFEST.new" && mv "$RSP_MANIFEST.new" "$RSP_MANIFEST"
+done
+out=$("$SCRIPT" 2>&1)
+{ [ "$(grep -cE '^zspam[1-9] .*spam-batch' <<<"$out")" = 9 ] \
+    && grep -qF "listed 10 repo(s) twice that are named from" <<<"$out"; } \
+  && ok "a batch whose members each forge a row for themselves is still judged as a batch" \
+  || no "members forging rows for their own rids slipped out of the spam-batch rule (D)"
 
 # A repo with no identity ref has no row of its own to tell a forged one from, so a row naming
 # it is not believed. zjunk1's refs are packed, refs/rad/id with them, and it keeps its name.

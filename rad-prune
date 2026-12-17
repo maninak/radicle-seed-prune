@@ -3388,8 +3388,9 @@ undo_apply() {
     print rid"\t"name"\t"desc
   }' > "$tmp/meta" || true
 # A line break in a description lets its author forge rows under any id. A real row
-# names a repo in storage, so other rows go. A repo listed twice keeps both rows for rule D,
-# as members agreeing with nothing, and gets no name, since nothing says which is forged.
+# names a repo in storage, so other rows go. A repo listed twice takes its name from its own
+# identity document. If that cannot be read, it keeps both rows for rule D, as members agreeing
+# with nothing, and gets no name, since nothing says which is forged.
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' > "$tmp/stored" 2>/dev/null \
   || true
 awk -F'\t' 'FILENAME == ARGV[1] { stored[$1] = 1; next } !($1 in stored) { print $1 }' \
@@ -3414,6 +3415,36 @@ nnoid=$(( $(wc -l < "$tmp/meta") - $(wc -l < "$tmp/meta-with-id") ))
           "those repos are judged without a name." >&2
 mv "$tmp/meta-with-id" "$tmp/meta"
 cut -f1 "$tmp/meta" | sort | uniq -d > "$tmp/meta-twice"
+# The node writes refs/rad/id only after verifying the document's signatures, so a row a
+# description forges cannot change what it holds. The description keeps only its first line,
+# the part `rad ls` prints on the repo's own row, because the rest holds the forged rows and
+# each member of a batch forging its own rid would agree with no other. Then the same cleaning
+# as the rows of `rad ls`.
+while IFS= read -r rid; do
+  read_delegates "$STORAGE/$rid"
+  [ -n "$iddoc" ] || continue
+  jq -r --arg rid "$rid" '.payload["xyz.radicle.project"]
+      | select((.name | type) == "string")
+      | [$rid, .name,
+         (if (.description | type) == "string" then (.description | split("\n")[0]) // ""
+          else "" end)]
+      | map(gsub("[\\t\\n\\r]"; " ")) | join("\t")' <<<"$iddoc" 2>/dev/null || true
+done < "$tmp/meta-twice" \
+  | LC_ALL=C tr -d '\000-\010\013-\037\177' \
+  | { iconv -f UTF-8 -t UTF-8 -c 2>/dev/null || true; } \
+  | LC_ALL=C sed "$HIDDEN_CHARS_SED" \
+  | awk -F'\t' 'NF == 3 && $2 ~ /[^ ]/' > "$tmp/meta-fromid"
+cut -f1 "$tmp/meta-fromid" > "$tmp/meta-fromid-rids"
+awk -F'\t' 'FILENAME == ARGV[1] { fromid[$1] = 1; next } !($1 in fromid)' \
+  "$tmp/meta-fromid-rids" "$tmp/meta" > "$tmp/meta-rest"
+cat "$tmp/meta-rest" "$tmp/meta-fromid" > "$tmp/meta"
+[ -s "$tmp/meta-fromid-rids" ] \
+  && echo "# '$RAD ls --all' listed $(wc -l < "$tmp/meta-fromid-rids") repo(s) twice that are" \
+          "named from their identity document, such as" \
+          "$(head -3 "$tmp/meta-fromid-rids" | sed 's/^/rad:/' | xargs). A description with a" \
+          "line break in it forges rows." >&2
+grep -vxFf "$tmp/meta-fromid-rids" "$tmp/meta-twice" > "$tmp/meta-unnamed" || true
+mv "$tmp/meta-unnamed" "$tmp/meta-twice"
 awk -F'\t' 'FILENAME == ARGV[1] { twice[$1] = 1; next } !($1 in twice)' \
   "$tmp/meta-twice" "$tmp/meta" > "$tmp/meta-named"
 if [ -s "$tmp/meta-twice" ]; then
