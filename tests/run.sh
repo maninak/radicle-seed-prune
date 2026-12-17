@@ -4034,11 +4034,14 @@ DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 MAX_PRUNE_COUNT=1 "${NOTTY[@]}" "$SCRIPT" --app
   && ! grep -qE 'zjunk1|zbwid9' "$RSP_HOME/.stub_unseed" 2>/dev/null; } \
   && ok "a run the runaway caps stop lifts no block and moves nothing out of the quarantine" \
   || no "a stopped run lifted a block or moved a repo out of the quarantine (rc=$rc)"
-DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+out=$(DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1)
 { [ -d "$STORAGE/zjunk1" ] && [ -d "$STORAGE/zbwid9" ] && [ ! -e "$Q/zjunk1" ] \
   && grep -q '^# unblocked: rad:zjunk1 .* local_copy=quarantined' "$AUDIT_DIR"/prune-20[1-9]*.log; } \
   && ok "--apply moves a repo due back out of the quarantine and lifts its block" \
   || no "a repo due back stayed in the quarantine, or its lift was not logged"
+grep -q '^# restart the node to announce them again' <<<"$out" \
+  && ok "the undo tells the operator to restart the node to announce what it moved back" \
+  || no "the undo moved a repo back from the quarantine without the restart hint"
 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
 { [ -d "$Q/zjunk1" ] && [ ! -e "$STORAGE/zjunk1" ] && [ -d "$STORAGE/zbwid9" ] \
   && grep -qE $'^zjunk1\t.*\tjunk-name\t' "$AUDIT_DIR"/prune-20[1-9]*.log \

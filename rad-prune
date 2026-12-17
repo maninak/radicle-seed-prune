@@ -1781,6 +1781,16 @@ quar_purge_all_if_critical() {
   return 0
 }
 
+# Repos back in storage are announced again when the node starts, so the operator is told to
+# restart it. Only where the unit exists, so a node run by hand or by another service manager
+# gets no failing command.
+print_restart_hint() {
+  if systemctl cat "$SERVICE" >/dev/null 2>&1; then
+    echo "# restart the node to announce them again: sudo systemctl restart $SERVICE"
+  else
+    echo "# restart the node to announce them again"
+  fi
+}
 
 if [ "$CMD" = quarantine ]; then
   case "$QVERB" in
@@ -1916,13 +1926,7 @@ if [ "$CMD" = quarantine ]; then
           fi
         done
       done
-      # Only where the unit exists, so a node run by hand or by another service manager gets no
-      # failing command.
-      if systemctl cat "$SERVICE" >/dev/null 2>&1; then
-        echo "# restart the node to announce them again: sudo systemctl restart $SERVICE"
-      else
-        echo "# restart the node to announce them again"
-      fi
+      print_restart_hint
       ;;
     delete)
       ndel=0
@@ -3308,7 +3312,7 @@ fi
 # already made, so it is seeded, as quarantine restore does. Each lift writes a
 # "# unblocked:" audit line, which also stops a second lift later.
 undo_apply() {
-  local rid state why reason size at ver copy lifted=0 failed=0 seeded=0
+  local rid state why reason size at ver copy lifted=0 failed=0 seeded=0 unannounced=0
   undo_failed=0
   [ "$nunblock" -gt 0 ] || return 0
   open_audit
@@ -3337,6 +3341,7 @@ undo_apply() {
               "block put back on it later could be lifted again, and the next --apply may block" \
               "it again." >&2
     lifted=$((lifted + 1))
+    [ "$copy" != quarantined ] || unannounced=$((unannounced + 1))
     if [ "$why" = kept ]; then
       if "$RAD" seed "rad:$rid" >/dev/null 2>&1; then
         seeded=$((seeded + 1))
@@ -3357,6 +3362,8 @@ undo_apply() {
          "by itself. To seed one, run rad seed with an id from the '# unblocked:' lines of" \
          "$audit"
   fi
+  # A run with nothing to prune exits before its --restart-node restart, so the hint always shows.
+  [ "$unannounced" = 0 ] || print_restart_hint
 }
 
 # ------------------------------------------------------------------- rid -> name + description
