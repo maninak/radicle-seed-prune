@@ -310,7 +310,7 @@ awk -F'\t' '!/^#/ && $1 !~ /^blocked-/ {print "rad:"$1}' \
 
 Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts a block rad-prune made when any of these holds:
 
-- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). For the size (B) and stale (C) rules, only once there is room for the repo ([more](#disk-pressure)). A deleted repo bigger than the size limit that release set for the verdict stays blocked.
+- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). A deleted repo bigger than the size limit that release set for the verdict stays blocked.
 - One of the repo's delegates announced new refs for it after it was pruned for inactivity (`junk-name`, `junk-id`, `size-outlier`, `stale`). If the audit log of the run that last pruned the repo recorded no delegates for it, any node announcing refs of its own counts. A node `deny.txt` names never counts. Needs `sqlite3`. This node forgets announcements after two weeks by default, so a run more than two weeks after the one before can miss some.
 - The verdict that pruned the repo is a known mistake (`UNDO_PARDON` or `UNDO_LIFT` in the script).
 - The repo is still in the quarantine and is in `keep.txt`. rad-prune also seeds it again, and this lift does not count against `UNDO_MAX_COUNT` or `UNDO_MAX_GB`.

@@ -22,6 +22,10 @@ All notable changes to this project are documented here. The format is based on 
 - **A dry run during a scheduled `--apply` can no longer leave a cache that a later run prunes on.** One run at a time uses the scan cache. Another run meanwhile reads every repo, without waiting.
 - **A repo can no longer dodge the junk-name (A), spam-batch (D) and malware (H) rules with a line break and its own id in its description.** Such a repo is now named from its identity document.
 
+### Removed
+
+- **`--apply` no longer lifts the blocks 0.8.0 set out to lift**, on repos that releases before 0.8.0 pruned with the size (B) and stale (C) rules, as media over 512 KiB (F), or as older projects with junk names (A). A seed upgrading straight from 0.7.x keeps those repos blocked. `rad unseed <rid>`, then `rad seed <rid>`, brings one back.
+
 ## [0.9.1] - 2026-12-10
 
 ### Changed

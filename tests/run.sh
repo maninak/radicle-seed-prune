@@ -622,6 +622,15 @@ pardon_script(){
   grep -q "^UNDO_PARDON=\"$PARDONED:" "$ROOT/pardoned" || { echo "ABORT: cannot set UNDO_PARDON" >&2; exit 3; }
   SCRIPT=$ROOT/pardoned
 }
+# The script in use with $LIFTONE in UNDO_LIFT, as a release may list a repo wrongly pruned as
+# junk-name. It builds on $SCRIPT, so it follows pardon_script, and SCRIPT=$REAL_SCRIPT puts
+# the real one back.
+lift_script(){
+  sed "s/^UNDO_LIFT=\"\"\$/UNDO_LIFT=\"$LIFTONE:999.0.0\"/" "$SCRIPT" > "$ROOT/lifted"
+  chmod +x "$ROOT/lifted"
+  grep -q "^UNDO_LIFT=\"$LIFTONE:" "$ROOT/lifted" || { echo "ABORT: cannot set UNDO_LIFT" >&2; exit 3; }
+  SCRIPT=$ROOT/lifted
+}
 # One past applied run, as the ratchet reads it: an audit log and its history.log line.
 # $1 = which run (1-9, oldest first), then any of "reason:count" for what it pruned,
 # "held:<rule>" for a rule it held back, "rules:<letters>" for the rules it ran with.
@@ -704,6 +713,30 @@ redescribe(){   # $1 = rid, $2 = its new description
     commit -qam 'describe' --date="@$ts +0000"
   git -C "$w" push -q --force "$d" master:refs/rad/id
   rm -rf "$w"
+}
+# Repos the stale rule (C) pruned a second time, each given as rid:bytes, and blocked. A
+# delegate announced new refs for each since, so a push lift is due. Writes the two logs (a
+# lift, then the second prune naming the delegate) and the announcements; needs sqlite3.
+push_lifted(){
+  local spec rid node=z6Mkfbt52NAcPcYKV36L6eWTnyfxyGrGrxvJBxF5pjjCctGQ key old new repo0
+  key=$(printf '1%.0s' {1..64}); old=$(printf 'a%.0s' {1..40})
+  new=$(printf 'c%.0s' {1..40}); repo0=$(printf '0%.0s' {1..40})
+  for spec; do printf '# unblocked: rad:%s why=active-since-prune reason=stale\n' "${spec%%:*}"; done \
+    | undo_log 19990101T000000Z '2025-12-01T00:00:00Z  pressure=0%'
+  for spec; do
+    rid=${spec%%:*}
+    undo_row "$rid" "${spec#*:}" stale
+    printf '# delegates: rad:%s %s:%s\n' "$rid" "$node" "$old"
+  done | undo_log 19990201T000000Z '2026-01-01T00:00:00Z  version=0.8.0  pressure=0%'
+  mkdir -p "$RSP_HOME/node"
+  { echo "create table if not exists announcements" \
+         "(node text, repo text, type text, message blob, timestamp integer);"
+    echo "delete from announcements;"
+    for spec; do
+      printf "insert into announcements values ('%s', 'rad:%s', 'refs', X'0014%s0001%s0014%s0000000000000000', 1769904000000);\n" \
+             "$node" "${spec%%:*}" "$repo0" "$key" "$new"
+    done; } | sqlite3 "$RSP_HOME/node/node.db"
+  for spec; do undo_block "${spec%%:*}"; done
 }
 
 summary(){
@@ -2168,6 +2201,7 @@ $(undo_row zcode4 1048576 link-farm)
 EOF
 # UNDO_LIFT names LIFTONE as wrongly pruned for its junk name, which it no longer has.
 LIFTONE=z26kA476mDX7H1GWiUfCqTWPKLa6i
+lift_script
 cp -a "$STORAGE/zcode7" "$STORAGE/$LIFTONE"
 printf '%s\thonestapp\t5\tpublic\t0\t90\t2000\ta real project\n' "$LIFTONE" >> "$RSP_MANIFEST"
 undo_log 19980101T000000Z '1998-01-01T00:00:00Z  pressure=0%' <<EOF
@@ -2201,6 +2235,7 @@ grep -q "^# unblocked: rad:$LIFTONE why=prune-failed reason=junk-name " "$log" \
     && ! grep -q 'unblocked: rad:zpin6' "$log" && ! grep -q 'unblocked: rad:zpriv7' "$log"; } \
   && ok "a failed removal nothing spares, or that the deny list made, keeps its block" \
   || no "a block was lifted on a repo merely missing from the plan, or denied"
+SCRIPT=$REAL_SCRIPT
 
 # --- keep.txt is read whole or not at all --- Every id on a line counts. An unreadable list
 # stops the run, since read as empty it lets every repo on it be pruned again.
@@ -3880,39 +3915,36 @@ out=$(cd "$ROOT" && env RAD_HOME="./rad-home" STORAGE="./rad-home/storage" \
 # not change; zundonew was pruned by a version that had the change; zundogone's block is gone;
 # zundoprior was blocked before rad-prune pruned it; zjunk1 is logged and blocked, yet in
 # storage. zundotiny and zundobig were pruned for media by an older version, zundobig above the
-# size that may come back, and zundofarm by the link-farm rule (E), which is gone. zundoquiet
-# and zundoheavy were pruned by the stale rule (C), and zundohuge by the size rule (B), before
-# those rules waited for disk pressure. The pardoned repo is lifted whatever its size and the
-# budget; LIFTONE, listed in UNDO_LIFT, within the budget.
+# size that may come back, and zundofarm by the link-farm rule (E), which is gone. The pardoned
+# repo is lifted whatever its size and the budget; LIFTONE, listed in UNDO_LIFT, within the
+# budget.
 build_fixture; assert_isolated
 DENYNID=z6MkgkW6TV5nSgbAraLxWj45jrnw7yRhK3bEgtaEpCVPKYkR
 PARDONED=z3przuV9nGYpx5hmgPG65miGhS68Q
 LIFTONE=z26kA476mDX7H1GWiUfCqTWPKLa6i
 pardon_script
+lift_script
 mkdir -p "$AUDIT_DIR"
 printf 'zundodeny\ndid:key:%s\n' "$DENYNID" > "$AUDIT_DIR/deny.txt"
 undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=0%' <<EOF
-$(undo_row zundotiny 1048576 media-dump)
+$(undo_row zundotiny 262144 media-dump)
 $(undo_row zundobig 104857600 media-dump)
 $(undo_row zundofarm 1048576 link-farm)
-$(undo_row zundoquiet 1048576 stale)
-$(undo_row zundohuge 1048576 size-outlier)
-$(undo_row zundoheavy 2000000000 stale)
 $(undo_row "$LIFTONE" 1048576 junk-name)
-$(undo_row zundodeny 1048576 media-dump)
-$(undo_row zundonid 1048576 media-dump)
+$(undo_row zundodeny 262144 media-dump)
+$(undo_row zundonid 262144 media-dump)
 # delegates: rad:zundonid $DENYNID:-
 $(undo_row zundospam 1048576 spam-batch)
-$(undo_row zundogone 1048576 media-dump)
-$(undo_row zundoprior 1048576 media-dump)
+$(undo_row zundogone 262144 media-dump)
+$(undo_row zundoprior 262144 media-dump)
 # was-blocked: rad:zundoprior
-$(undo_row zjunk1 1048576 media-dump)
+$(undo_row zjunk1 262144 media-dump)
 EOF
 undo_log 20000301T000000Z '2026-03-01T00:00:00Z  version=0.9.0  pressure=0%' <<EOF
 $(undo_row zundonew 1048576 media-dump)
 $(undo_row "$PARDONED" 104857600 media-dump)
 EOF
-undo_block zundotiny zundobig zundofarm zundoquiet zundohuge zundoheavy "$LIFTONE" zundodeny zundonid zundospam zundonew \
+undo_block zundotiny zundobig zundofarm "$LIFTONE" zundodeny zundonid zundospam zundonew \
            zundohand zundoprior "$PARDONED" zjunk1
 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
 for pair in "zundohand:a block no audit log explains" "zundodeny:a repo deny.txt names" \
@@ -3930,47 +3962,6 @@ done
   && [ "$(undo_state "$PARDONED")" = unblock ] && [ ! -s "$RSP_HOME/.stub_unseed" ]; } \
   && ok "a dry run says which blocks would be lifted, and lifts none" \
   || no "a dry run misjudged the media or link-farm verdicts or the pardon, or lifted a block"
-# The stale rule (C) prunes at any free space under DISK_AWARE=0, and under pressure, so its
-# old block is lifted only on a disk with room, where the rule waits.
-roomy=$(undo_state zundoquiet)
-DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
-  PRUNE_TARGET_MARGIN_PCT=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
-calm="$(undo_state zundoquiet) $(undo_state zundohuge) $(undo_state zundoheavy)"
-DISK_AWARE=1 PRESSURE_RELAX_PCT=100 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
-  ABS_SIZE_FLOOR_MB=1 run >/dev/null
-tight=$(undo_state zundoquiet)
-{ [ -z "$roomy" ] && [ "$calm" = "unblock unblock unblock" ] && [ -z "$tight" ]; } \
-  && ok "an old size (B) or stale (C) block is lifted only while the disk has room" \
-  || no "an old B or C block was lifted while the rules prune (DISK_AWARE=0: '$roomy'," \
-        "pressure: '$tight') or kept on a disk with room ('$calm')"
-# Lifted repos must not use that room up, or the rules prune them again under pressure. The
-# relaxed threshold, or the margin above it that B and C prune back to, is set 1 to 2 GB under
-# free space, which the 2 GB repo would cross.
-# Rounded down: df rounds its own block counts up, which would leave under 1 GB of room.
-avail_gb=$(df -P -B1 "$STORAGE" | awk 'NR == 2 { print int($4 / 1e9) }')
-if [ "$avail_gb" -ge 3 ]; then
-  DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=$(( avail_gb - 1 )) PRESSURE_CRIT_PCT=0 \
-    PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_PCT=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
-  { [ "$(undo_state zundoheavy)" = unblock-later ] && [ "$(undo_state zundoquiet)" = unblock ]; } \
-    && ok "a B or C lift that would bring the disk under pressure waits for a later run" \
-    || no "a B or C lift used up the room that keeps those rules waiting"
-  # A 2% margin, with the relaxed threshold set so that the two add up to 1 to 2 GB under free
-  # space. Ignoring the margin would leave the 2 GB repo room on a disk over 50 GB.
-  read -r disk_b avail_b < <(df -P -B1 "$STORAGE" | awk 'NR == 2 { print $2, $4 }')
-  margin_gb=$(awk -v t="$disk_b" 'BEGIN { print t * 2 / 100 / 1e9 }')
-  relax_gb=$(awk -v a="$avail_b" -v m="$margin_gb" 'BEGIN { print int(a / 1e9 - m) - 1 }')
-  if [ "$relax_gb" -ge 0 ] && awk -v m="$margin_gb" 'BEGIN { exit !(m >= 1.1) }'; then
-    DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB="$relax_gb" PRESSURE_CRIT_PCT=0 \
-      PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_PCT=2 ABS_SIZE_FLOOR_MB=1 run >/dev/null
-    { [ "$(undo_state zundoheavy)" = unblock-later ] && [ "$(undo_state zundoquiet)" = unblock ]; } \
-      && ok "a B or C lift waits rather than use the margin B and C prune back to" \
-      || no "a B or C lift used up the margin above the relaxed threshold"
-  else
-    skip "the B or C lift margin (disk under 50 GB, or too little free)"
-  fi
-else
-  skip "the B or C lift headroom (under 3 GB free here)"
-fi
 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 UNDO_MAX_COUNT=0 run >/dev/null
 { [ "$(undo_state zundotiny)" = unblock-later ] && [ "$(undo_state "$PARDONED")" = unblock ] \
   && [ "$(undo_state "$LIFTONE")" = unblock-later ]; } \
@@ -4118,7 +4109,7 @@ DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
 # tries again.
 build_fixture; assert_isolated
 undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=0%' <<EOF
-$(undo_row zundotiny 1048576 media-dump)
+$(undo_row zundotiny 262144 media-dump)
 EOF
 undo_block zundotiny
 out=$(DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 RSP_SEED_LIST_FAIL=1 "${NOTTY[@]}" "$SCRIPT" --apply \
@@ -4322,21 +4313,21 @@ lifted=$(grep -c $'^C\t' "$AUDIT_DIR/last-run/held.tsv")
   || no "the ratchet's exemption for repeats is wrong (by hand: $byhand, other: $otherrule, lifted: $lifted)"
 
 # UNDO_LIFT names repos wrongly pruned as junk-name, so it lifts nothing else: LIFTONE's newest
-# verdict here is stale, which waits for the disk to have room like any other. A pardon spares
-# its repo the media rule (F) alone, and the stale rule (C) still prunes it.
+# verdict here is stale. A pardon spares its repo the media rule (F) alone, and the stale rule
+# (C) still prunes it.
 build_fixture; assert_isolated
 LIFTONE=z26kA476mDX7H1GWiUfCqTWPKLa6i
 PARDONED=z3przuV9nGYpx5hmgPG65miGhS68Q
 pardon_script
+lift_script
 undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=80%' <<EOF
 $(undo_row "$LIFTONE" 1500000000 stale)
 EOF
 undo_block "$LIFTONE"
-DISK_AWARE=1 PRESSURE_RELAX_PCT=100 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
-  ABS_SIZE_FLOOR_MB=1 run >/dev/null
+DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
 [ -z "$(undo_state "$LIFTONE")" ] \
   && ok "an UNDO_LIFT entry does not lift a block made under another verdict" \
-  || no "UNDO_LIFT lifted a stale block under pressure ($(undo_state "$LIFTONE"))"
+  || no "UNDO_LIFT lifted a stale block ($(undo_state "$LIFTONE"))"
 cp -a "$STORAGE/zmediaone" "$STORAGE/$PARDONED"
 printf '%s\tshots\t2\tpublic\t0\t60\t100\tscreenshots\n' "$PARDONED" >> "$RSP_MANIFEST"
 asmedia=$(run)
@@ -4350,20 +4341,56 @@ asstale=$(run)
   || no "a pardoned repo was pruned as media, or spared the stale rule (C)"
 SCRIPT=$REAL_SCRIPT
 
-# Every repo coming back takes room, so the size (B) and stale (C) lifts are weighed after all
-# the others, and against repos earlier runs lifted that the node has not fetched yet. The
-# relaxed threshold sits 2 to 3 GB under free space.
+# A push lift after a second size (B) or stale (C) prune must not use up the room that keeps
+# those rules waiting, or they prune the repo again under pressure. The relaxed threshold, or
+# the margin above it that B and C prune back to, is set 1 to 2 GB under free space, which the
+# 2 GB repo would cross.
+build_fixture; assert_isolated
+# Rounded down: df rounds its own block counts up, which would leave under 1 GB of room.
+avail_gb=$(df -P -B1 "$STORAGE" | awk 'NR == 2 { print int($4 / 1e9) }')
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  skip "the push lift headroom (sqlite3 is not installed)"
+elif [ "$avail_gb" -ge 3 ]; then
+  push_lifted zheadquiet:1048576 zheadheavy:2000000000
+  DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB=$(( avail_gb - 1 )) PRESSURE_CRIT_PCT=0 \
+    PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_PCT=0 ABS_SIZE_FLOOR_MB=1 run >/dev/null
+  { [ "$(undo_state zheadheavy)" = unblock-later ] && [ "$(undo_state zheadquiet)" = unblock ]; } \
+    && ok "a B or C lift that would bring the disk under pressure waits for a later run" \
+    || no "a B or C lift used up the room that keeps those rules waiting"
+  # A 2% margin, with the relaxed threshold set so that the two add up to 1 to 2 GB under free
+  # space. Ignoring the margin would leave the 2 GB repo room on a disk over 50 GB.
+  read -r disk_b avail_b < <(df -P -B1 "$STORAGE" | awk 'NR == 2 { print $2, $4 }')
+  margin_gb=$(awk -v t="$disk_b" 'BEGIN { print t * 2 / 100 / 1e9 }')
+  relax_gb=$(awk -v a="$avail_b" -v m="$margin_gb" 'BEGIN { print int(a / 1e9 - m) - 1 }')
+  if [ "$relax_gb" -ge 0 ] && awk -v m="$margin_gb" 'BEGIN { exit !(m >= 1.1) }'; then
+    DISK_AWARE=1 PRESSURE_RELAX_PCT=0 PRESSURE_RELAX_GB="$relax_gb" PRESSURE_CRIT_PCT=0 \
+      PRESSURE_CRIT_GB=0 PRUNE_TARGET_MARGIN_PCT=2 ABS_SIZE_FLOOR_MB=1 run >/dev/null
+    { [ "$(undo_state zheadheavy)" = unblock-later ] && [ "$(undo_state zheadquiet)" = unblock ]; } \
+      && ok "a B or C lift waits rather than use the margin B and C prune back to" \
+      || no "a B or C lift used up the margin above the relaxed threshold"
+  else
+    skip "the B or C lift margin (disk under 50 GB, or too little free)"
+  fi
+else
+  skip "the B or C lift headroom (under 3 GB free here)"
+fi
+
+# Every repo coming back takes room, so the push lifts after a second size (B) or stale (C)
+# prune are weighed after all the others, and against repos earlier runs lifted that the node
+# has not fetched yet. The relaxed threshold sits 2 to 3 GB under free space.
 build_fixture; assert_isolated
 avail_gb=$(df -P -B1000000000 "$STORAGE" | awk 'NR == 2 { print $4 }')
-if [ "$avail_gb" -ge 4 ]; then
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  skip "the B or C lift headroom (sqlite3 is not installed)"
+elif [ "$avail_gb" -ge 4 ]; then
   undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=0%' <<EOF
 $(undo_row zroomfarm1 500000000 link-farm)
 $(undo_row zroomfarm2 500000000 link-farm)
 $(undo_row zroomfarm3 500000000 link-farm)
 $(undo_row zroomfarm4 500000000 link-farm)
-$(undo_row zroomquiet 1500000000 stale)
 EOF
-  undo_block zroomfarm1 zroomfarm2 zroomfarm3 zroomfarm4 zroomquiet
+  undo_block zroomfarm1 zroomfarm2 zroomfarm3 zroomfarm4
+  push_lifted zroomquiet:1500000000
   # Free space is read again for each run, since other work on this disk moves it. df rounds
   # it up to the next GB.
   room(){
@@ -4375,12 +4402,9 @@ EOF
   { [ "$(undo_state zroomfarm4)" = unblock ] && [ "$(undo_state zroomquiet)" = unblock-later ]; } \
     && ok "a B or C lift is weighed against the room every other lift takes" \
     || no "a B or C lift used room other lifts take ($(undo_state zroomquiet))"
-  # Replaces the log above, so only these two are lifted.
-  undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=0%' <<EOF
-$(undo_row zroomquietA 1500000000 stale)
-$(undo_row zroomquietB 1900000000 stale)
-EOF
-  undo_block zroomquietA zroomquietB
+  # Replaces the logs above, so only these two are lifted.
+  rm "$AUDIT_DIR/prune-20000101T000000Z.log"
+  push_lifted zroomquietA:1500000000 zroomquietB:1900000000
   # Only a node that seeds what it is offered fetches a lifted repo by itself.
   cp "$CONFIG" "$ROOT/config.saved"
   jq '.node.seedingPolicy.default = "allow"' "$ROOT/config.saved" > "$CONFIG"
