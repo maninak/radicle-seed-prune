@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-19
+
+### Fixed
+
+- **A btrfs quota on storage is now read when storage's subvolume is not mounted on its own**, instead of a warning that its filesystem is not found. Thanks to justarandomgeek for the report.
+
 ## [0.10.0] - 2026-12-17
 
 ### Added
