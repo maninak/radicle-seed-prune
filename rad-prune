@@ -550,14 +550,20 @@ BTRFS_SYSFS="${RSP_TEST_BTRFS_SYSFS:-/sys/fs/btrfs}"
 
 # The /sys/fs/btrfs directory of the btrfs filesystem $1 is on, or nothing when none matches.
 # Found by block device, because each btrfs subvolume has a device number of its own, so stat
-# cannot tell two subvolumes of one filesystem from two filesystems.
+# cannot tell two subvolumes of one filesystem from two filesystems. findmnt names the device
+# first, because for a subvolume that is not mounted itself df finds no mount with its device
+# number and names the device "-". findmnt appends the mounted subvolume, if any, as in
+# /dev/sda[/@].
 btrfs_dir() {
   local dev link
-  dev=$(df -P "$1" 2>/dev/null | awk 'NR == 2 { print $1 }') || true
-  [ -n "$dev" ] || return 0
-  dev=$(readlink -f -- "$dev") || return 0
-  for link in "$BTRFS_SYSFS"/*/devices/"${dev##*/}"; do
-    if [ -e "$link" ]; then echo "${link%/devices/*}"; return 0; fi
+  for dev in "$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -n 1)" \
+             "$(df -P "$1" 2>/dev/null | awk 'NR == 2 { print $1 }')"; do
+    dev=${dev%%\[*}
+    [ -n "$dev" ] && [ "$dev" != - ] || continue
+    dev=$(readlink -f -- "$dev") || continue
+    for link in "$BTRFS_SYSFS"/*/devices/"${dev##*/}"; do
+      if [ -e "$link" ]; then echo "${link%/devices/*}"; return 0; fi
+    done
   done
   return 0
 }

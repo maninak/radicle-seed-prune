@@ -2557,7 +2557,8 @@ build_fixture; assert_isolated
 fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
 printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
   'echo "fake 10240 9240 1000 90% /"' > "$fakedf/df"
-chmod +x "$fakedf/df"
+printf '#!/bin/sh\nexit 1\n' > "$fakedf/findmnt"   # so the fake df names the device
+chmod +x "$fakedf/df" "$fakedf/findmnt"
 small="DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0"
 small="$small PRESSURE_CRIT_GB=0"
 Q="$RSP_HOME/prune-audit/quarantine"
@@ -2585,7 +2586,8 @@ build_fixture; assert_isolated
 fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
 printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
   'echo "fake 10240 9240 1000 90% /"' > "$fakedf/df"
-chmod +x "$fakedf/df"
+printf '#!/bin/sh\nexit 1\n' > "$fakedf/findmnt"   # so the fake df names the device
+chmod +x "$fakedf/df" "$fakedf/findmnt"
 small="DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0"
 small="$small PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB=1 ABS_SIZE_FLOOR_MB_AGG=1"
 small="$small RULES=BC"
@@ -2620,7 +2622,8 @@ build_fixture; assert_isolated
 fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
 printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
   'echo "fake 29296875 23535156 5761719 81% /"' > "$fakedf/df"
-chmod +x "$fakedf/df"
+printf '#!/bin/sh\nexit 1\n' > "$fakedf/findmnt"   # so the fake df names the device
+chmod +x "$fakedf/df" "$fakedf/findmnt"
 truncate -s 1700000000 "$STORAGE/zheavy/objects/pack/filler"   # sparse, so it takes no disk
 # The settings this file exports for other sections, one of which a whole run leaves set.
 out=$(env -u DISK_AWARE -u ABS_SIZE_FLOOR_MB -u MEDIA_MIN_BYTES -u RULES \
@@ -2643,7 +2646,8 @@ fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
 printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
   'echo "fake 976562500 97656250 878906250 10% /"' > "$fakedf/df"
 printf '#!/bin/sh\necho 257\n' > "$fakedf/btrfs"
-chmod +x "$fakedf/df" "$fakedf/btrfs"
+printf '#!/bin/sh\nexit 1\n' > "$fakedf/findmnt"   # so the fake df names the device
+chmod +x "$fakedf/df" "$fakedf/btrfs" "$fakedf/findmnt"
 sysfs="$ROOT/sysfs"; group="$sysfs/fsid/qgroups/0_257"
 mkdir -p "$sysfs/fsid/devices/fake" "$group"
 echo 0 > "$sysfs/fsid/qgroups/inconsistent"
@@ -2654,6 +2658,18 @@ small="DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=
 small="$small PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB=1 ABS_SIZE_FLOOR_MB_AGG=1 RULES=B"
 roomy=$(env PATH="$fakedf:$PATH" $small "$SCRIPT" 2>&1)
 quota=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" $small "$SCRIPT" 2>&1)
+# A subvolume nested in a mounted one has a device number no mount has, so df names the
+# device "-", and findmnt names the mount's, with the mounted subvolume after it.
+nested="$ROOT/nested"; mkdir -p "$nested"
+printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
+  'echo "- 976562500 97656250 878906250 10% /"' > "$nested/df"
+printf '#!/bin/sh\necho "/dev/fake[/@]"\n' > "$nested/findmnt"
+cp "$fakedf/btrfs" "$nested/"; chmod +x "$nested/df" "$nested/findmnt"
+nestedq=$(env PATH="$nested:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" $small "$SCRIPT" 2>&1)
+{ grep -qE '^zbig2 .* size-outlier ' <<<"$nestedq" \
+  && grep -q '^# disk .* of a 0.0 GB btrfs quota' <<<"$nestedq"; } \
+  && ok "a btrfs quota on a subvolume nested in a mounted one is read" \
+  || no "a nested subvolume's btrfs quota was not read: $(grep -m1 'WARN\|^# disk' <<<"$nestedq")"
 echo 2 > "$group/limit_flags"; echo 0 > "$group/max_referenced"
 echo 10000000 > "$group/max_exclusive"
 exclusive=$(env PATH="$fakedf:$PATH" RSP_TEST_BTRFS_SYSFS="$sysfs" $small "$SCRIPT" 2>&1)
@@ -3771,7 +3787,8 @@ build_fixture; assert_isolated
 fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
 printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
   'echo "fake 10240 9240 1000 90% /"' > "$fakedf/df"
-chmod +x "$fakedf/df"
+printf '#!/bin/sh\nexit 1\n' > "$fakedf/findmnt"   # so the fake df names the device
+chmod +x "$fakedf/df" "$fakedf/findmnt"
 for i in 1 2; do past_run "$i" stale:6; done
 for i in 3 4 5; do past_run "$i" held:C; done
 head -c 400000 /dev/urandom > "$STORAGE/ztwoyr3/objects/pack/filler"
@@ -4238,7 +4255,8 @@ EOF
   fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
   printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
     'echo "fake 10240 9240 1000 90% /"' > "$fakedf/df"
-  chmod +x "$fakedf/df"
+  printf '#!/bin/sh\nexit 1\n' > "$fakedf/findmnt"   # so the fake df names the device
+  chmod +x "$fakedf/df" "$fakedf/findmnt"
   env PATH="$fakedf:$PATH" DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 \
     PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 ABS_SIZE_FLOOR_MB=1 RULES=A "$SCRIPT" >/dev/null 2>&1
   { [ "$calm" = unblock ] && [ "$(undo_state zrvagain)" = unblock-later ] \
