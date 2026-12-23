@@ -1780,6 +1780,14 @@ quar_need_storage() {
        "delete one anyway: $SELF_CMD quarantine delete <rid>" >&2
   exit 5
 }
+# Prints how many repos the last run left in storage, "some" if it left no count, as 0.10.1 and
+# older do or a full disk can cause, and nothing if no run is on record.
+repos_last_run() {
+  local n
+  [ -d "$AUDIT_DIR/last-run" ] || return 0
+  n=$(sed -n 's/^repos\t//p' "$AUDIT_DIR/last-run/storage.tsv" 2>/dev/null) || true
+  echo "${n:-some}"
+}
 # Prints the id of every repo in storage and in the quarantine.
 quar_both() {
   local d
@@ -1971,6 +1979,13 @@ if [ "$CMD" = quarantine ]; then
     restore)
       [ "${#QARGS[@]}" -gt 0 ] \
         || { echo "usage: $SELF_CMD quarantine restore <rid>..." >&2; exit 2; }
+      # A repo put into an empty mount point would make the disk look mounted to the next purge.
+      if ! storage_seen && [ "$(repos_last_run)" != 0 ]; then
+        echo "# ABORT: cannot see any repo in $STORAGE, so nothing is restored. Check that its" \
+             "disk is mounted. If it is meant to be empty, run \`$SELF_CMD --force\` once," \
+             "without --apply, then restore again." >&2
+        exit 5
+      fi
       # Identities an earlier run blocked as malware (rule H), and which the node still blocks.
       # If blocks cannot be listed, all count as still blocked, and rad's error says why.
       hblocked=$(malware_blocked_before)
@@ -3545,6 +3560,22 @@ undo_apply() {
 # with nothing, and gets no name, since nothing says which is forged.
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' \
   > "$tmp/stored" 2>/dev/null || true
+# A disk that is not mounted leaves an empty directory, which would read as "nothing to prune"
+# and purge the quarantine.
+had_repos=$(repos_last_run)
+if [ "$CMD" != check-mine ] && [ "$FORCE" = 0 ] \
+   && [ ! -s "$tmp/stored" ] && [ "${had_repos:-0}" != 0 ]; then
+  if [ "$had_repos" = some ]; then had="no run has recorded that it was empty"
+  else had="the last run left $had_repos there"; fi
+  echo "# ABORT: $STORAGE holds no repos, but $had. Check that its disk is mounted. If it is" \
+       "meant to be empty, run \`$SELF_CMD --force\` once, without --apply. If the quarantine" \
+       "still holds repos, --apply keeps stopping until you restore them or delete them by name" \
+       "with \`$SELF_CMD quarantine delete <rid>...\`." >&2
+  exit 5
+fi
+# --force does not say that a disk is mounted, so it deletes no quarantined copy either. Asked
+# before a lift can put a repo back, which would make an empty storage look mounted.
+if [ "$APPLY" = 1 ] && [ "$QUARANTINE" = 1 ]; then quar_need_storage; fi
 awk -F'\t' 'FILENAME == ARGV[1] { stored[$1] = 1; next } !($1 in stored) { print $1 }' \
   "$tmp/stored" "$tmp/meta" | sort -u > "$tmp/meta-foreign"
 awk -F'\t' 'FILENAME == ARGV[1] { stored[$1] = 1; next } ($1 in stored)' \
@@ -3745,6 +3776,13 @@ fi
 # Collect those errors and never let one abort the run.
 scanerr="$tmp/scan-errors"; : > "$scanerr"
 nrepos=$(find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' 2>>"$scanerr" | wc -l) || true
+# Storage went away during the scan. Recording it as empty would let quarantine restore write
+# into the empty mount point.
+if [ "$nrepos" = 0 ] && [ -s "$tmp/stored" ]; then
+  echo "# ABORT($mode): $STORAGE had $(count "$(wc -l < "$tmp/stored")" repo repos) when this" \
+       "run started and has none now. Check that its disk is mounted." >&2
+  exit 5
+fi
 
 progress_start "sizes" "$nrepos" "$tmp/du"
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
@@ -6489,6 +6527,9 @@ if [ "$lr_ok" = 1 ]; then
         $1 == "h" && ($2 in copy) && ($3 in listed) { print $2 "\t" $3 "\t" $4 }' \
         "$tmp/copy-why" "$tmp/deny-oids-owned" "$tmp/copy" | sort; } \
     > "$staging/deny-copy-files.tsv" 2>/dev/null || lr_ok=0
+  { lr_head "How many repos the last run left in storage. When storage turns up empty, the next" \
+            "run reads this to tell a disk that is not mounted from a seed with no repos."
+    printf 'repos\t%s\n' "$nrepos"; } > "$staging/storage.tsv" 2>/dev/null || lr_ok=0
   { lr_head "Everything the last run could not read."
     cat "$scanerr"; } > "$staging/scan-errors.txt" 2>/dev/null || lr_ok=0
 fi
@@ -7124,6 +7165,14 @@ if [ "$RESTART" = 1 ]; then
     || echo "# WARN restart failed; run: sudo systemctl restart $SERVICE" >&2
 fi
 
+# What is left now, not what the scan found, so a seed pruned to zero starts its next run.
+if [ -f "$lastrun/storage.tsv" ]; then
+  { sed '/^repos\t/d' "$lastrun/storage.tsv" > "$lastrun/storage.tsv.new" \
+      && printf 'repos\t%s\n' "$((nrepos - deleted))" >> "$lastrun/storage.tsv.new" \
+      && mv -f "$lastrun/storage.tsv.new" "$lastrun/storage.tsv"; } 2>/dev/null \
+    || echo "# WARN could not update $lastrun/storage.tsv, so a run that finds storage empty may" \
+            "stop and ask for --force." >&2
+fi
 # one appended line per run: the index into the per-run audit logs
 add_header "$AUDIT_DIR/history.log" \
   "One line per applying run that went ahead with its plan: when, repos pruned, GiB moved" \

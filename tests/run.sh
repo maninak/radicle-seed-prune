@@ -2820,6 +2820,66 @@ grep -q '^zbig2' "$AUDIT_DIR"/prune-*.log || rc=unplanned
   && ok "a repo kept, pushed to or not checked after the scan stays, and the rest goes" \
   || no "a repo kept, pushed to or not checked after the scan was pruned or blocked (rc=$rc)"
 
+# A disk that did not mount leaves an empty directory. That is no seed with nothing to prune,
+# and the quarantine may hold the last copies.
+build_fixture; assert_isolated
+RULES=A "${NOTTY[@]}" "$SCRIPT" >/dev/null 2>&1
+mkdir -p "$AUDIT_DIR/quarantine/zexpq1"; touch -d "40 days ago" "$AUDIT_DIR/quarantine/zexpq1"
+mv "$STORAGE" "$ROOT/unmounted"; mkdir "$STORAGE"
+RULES=A "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null >/dev/null 2>&1; rc=$?
+[ -d "$AUDIT_DIR/quarantine/zexpq1" ]; stayed=$?
+RULES=A "${NOTTY[@]}" "$SCRIPT" --force >/dev/null 2>&1; forced=$?
+RULES=A "${NOTTY[@]}" "$SCRIPT" >/dev/null 2>&1; after=$?
+{ [ "$rc" = 5 ] && [ "$stayed" = 0 ] && [ "$forced" = 0 ] && [ "$after" = 0 ]; } \
+  && ok "a run stops on storage that turned up empty, until --force says that is right" \
+  || no "storage that is not mounted read as a clean seed (rc=$rc, forced $forced, after $after)"
+# --force is in some cron lines, and a kept repo put back would make empty storage look mounted.
+echo zexpq1 > "$AUDIT_DIR/keep.txt"; mkdir "$AUDIT_DIR/quarantine/zexpq2"
+touch -d "40 days ago" "$AUDIT_DIR/quarantine/zexpq2"
+RULES=A "${NOTTY[@]}" "$SCRIPT" --apply --yes --force </dev/null >/dev/null 2>&1; rc=$?
+# 0.10.1 left last-run/ without a count of the repos in storage.
+rm "$AUDIT_DIR/last-run/storage.tsv"
+RULES=A "${NOTTY[@]}" "$SCRIPT" >/dev/null 2>&1; upgraded=$?
+# A full disk can leave that file empty.
+: > "$AUDIT_DIR/last-run/storage.tsv"
+RULES=A "${NOTTY[@]}" "$SCRIPT" >/dev/null 2>&1; cut=$?
+{ [ "$rc" = 5 ] && [ -d "$AUDIT_DIR/quarantine/zexpq2" ] && [ "$upgraded" = 5 ] \
+    && [ "$cut" = 5 ]; } \
+  && ok "empty storage costs no copy under --force, and stops the first run after 0.10.1" \
+  || no "empty storage was taken for a clean seed (forced apply $rc, after 0.10.1 $upgraded, count lost $cut)"
+# A restore into the empty directory would make it look mounted to the purge after it. Once a
+# run has recorded that storage was empty, restore works.
+printf 'repos\t5\n' > "$AUDIT_DIR/last-run/storage.tsv"; rm "$AUDIT_DIR/keep.txt"
+"$SCRIPT" quarantine restore zexpq1 >/dev/null 2>&1; rc=$?
+"$SCRIPT" quarantine purge >/dev/null 2>&1
+[ -d "$AUDIT_DIR/quarantine/zexpq1" ] && [ -d "$AUDIT_DIR/quarantine/zexpq2" ]; stayed=$?
+printf 'repos\t0\n' > "$AUDIT_DIR/last-run/storage.tsv"
+"$SCRIPT" quarantine restore zexpq1 >/dev/null 2>&1; rc2=$?
+{ [ "$rc" = 5 ] && [ "$stayed" = 0 ] && [ "$rc2" = 0 ] && [ -d "$STORAGE/zexpq1" ]; } \
+  && ok "restore needs storage that shows a repo, or a run that recorded it as empty" \
+  || no "restore made an unmounted storage look mounted, or failed (rc=$rc, $stayed, $rc2)"
+
+# A disk that goes away during the scan. The run must not record that storage was empty, since
+# restore would then write into the empty mount point. This rad swaps storage for an empty
+# directory, after the check at the start and before the repos are counted.
+build_fixture; assert_isolated
+RULES=A "${NOTTY[@]}" "$SCRIPT" >/dev/null 2>&1
+count_was=$(cat "$AUDIT_DIR/last-run/storage.tsv")
+cat > "$ROOT/bin/rad-unmounts" <<'GONE'
+#!/usr/bin/env bash
+if [ "$1 ${2:-}" = "node routing" ]; then
+  mv "$RSP_HOME/storage" "$RSP_HOME/unmounted"; mkdir "$RSP_HOME/storage"
+fi
+exec "$RSP_HOME/../bin/rad" "$@"
+GONE
+chmod +x "$ROOT/bin/rad-unmounts"
+RAD="$ROOT/bin/rad-unmounts" RULES=A "${NOTTY[@]}" "$SCRIPT" --apply --yes --force \
+  </dev/null >/dev/null 2>&1; rc=$?
+{ [ "$rc" = 5 ] && [ -d "$RSP_HOME/unmounted/zjunk1" ] \
+    && [ "$(cat "$AUDIT_DIR/last-run/storage.tsv")" = "$count_was" ]; } \
+  && ok "a disk that goes away during the scan is not recorded as empty storage" \
+  || no "a disk that went away during the scan read as empty storage (rc=$rc)"
+
 # --- the run cache --- Rules F and G read every repo's contents and reuse their per-repo
 # output between runs. The danger is a verdict resting on evidence that is no longer true.
 build_fixture; assert_isolated

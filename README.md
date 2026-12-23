@@ -118,7 +118,7 @@ The plan goes to stdout and everything else, progress included, to stderr, so `>
 | `2`  | Bad argument, or a setting with a bad value (the run names it)                                                                                                                                                                      |
 | `3`  | The plan tripped a runaway cap; nothing was pruned. Read it, then re-run with `--force`                                                                                                                                             |
 | `4`  | A rule planned far more repos than usual, so the run skipped them and pruned the rest. Read the plan, then `--force` ([more](#safety-and-recovery)) |
-| `5`  | Refused to run: it could not read enough of the node, the disk, storage or `keep.txt` to trust what it would do, or another `--apply`, `--block-peers` or quarantine run holds the lock. The run says what. No repo was pruned, but leftovers of a stopped run may already be deleted |
+| `5`  | Refused to run, the run says what ([more](#safety-and-recovery)) |
 | `6`  | `check-mine` found a repo of yours that a seed running rad-prune would prune, or would list as possible malware                                                                                                                     |
 
 ## Checking your own repos
@@ -247,6 +247,7 @@ A btrfs quota on storage's subvolume counts as the disk (needs `btrfs-progs` and
 - **A rule that suddenly plans far more repos than usual is skipped.** An unattended run skips the repos of a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. The other rules go ahead, and the run exits 4. Under disk pressure, the size (B) and stale (C) rules still prune their biggest repos up to that limit, which raises the limit over several runs. A dry run shows what would be skipped, and `--force` or a `y` at the prompt gets past it.
 - **Freshness guard** skips any repo whose storage directory was written within `FRESH_GUARD_DAYS` (2), which is what a fetch still arriving looks like.
 - **A repo that changes while a run scans or waits at the prompt stays.** That is a repo you add to `keep.txt`, one this node pushes to, or, for the junk-name (A), size (B) and stale (C) rules, one a peer pushes to. A repo that cannot be checked again stays too. The run names each one.
+- **Empty storage aborts.** When storage holds no repos but the last run left some there, or 0.10.1 or older ran last, the run stops with exit 5 before it purges anything, because the disk is probably not mounted. A run also stops, even with `--force`, when storage had repos at the start and has none when the run counts them. It stops only if storage is completely empty, so it misses an unmounted disk once the node has fetched a repo into the empty directory. If storage is meant to be empty, run `rad prune --force` once, without `--apply`. Until then `quarantine restore` puts nothing into empty storage either. If the quarantine still holds repos, `--apply` keeps stopping until you restore them or delete them by name with `quarantine delete <rid>...`.
 - **Blind scans abort.** When more than `MAX_SCAN_FAIL_PCT` (10%) of the repos in storage cannot be read, the run stops with exit 5 instead of printing a small plan.
 - **The tool lifts only blocks it made**, at most once per repo, except a repo pruned by the size (B) or stale (C) rule, which may come back on a push from its delegates ([more](#blocks-the-tool-lifts-on-its-own)).
 - **Audit log** records every prune, every block and every lifted block, with the evidence behind it.
@@ -470,6 +471,7 @@ Anything this tool does is written to `$RAD_HOME/prune-audit/` (default `~/.radi
   - `held.tsv`: every rule an unattended run would skip for planning far more repos than usual. Its repos are still listed in `plan.tsv`, since `--force` or a yes would prune them.
   - `unprune-plan.tsv`: each block the run plans to [lift](#blocks-the-tool-lifts-on-its-own), holds for a later run, or leaves blocked, with why and whether the repo is quarantined, deleted or still in storage. It is the plan, not the outcome; the audit log's `# unblocked:` lines record each lift.
   - `scan-errors.txt`: everything the run could not read.
+  - `storage.tsv`: how many repos the run left in storage. The next run reads it when storage turns up empty.
   - `A-junk-name-kept-imports.tsv`: every junk-named repo the junk-name rule (A) kept because its history starts more than 14 days before its `rad init`.
   - `D-spam-batch-templates.tsv`: every template of the spam-batch rule (D), with how many repos matched it.
   - `F-media-kept-few-seeds.tsv`: every dump the media rule (F) found and kept because fewer than `MEDIA_MIN_SEEDS` other nodes seed it. Empty at the default of 0.
