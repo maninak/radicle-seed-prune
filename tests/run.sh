@@ -2616,6 +2616,29 @@ out=$("$SCRIPT" quarantine purge 2>&1)
   && ok "quarantine purge keeps a repo in keep.txt past its window, and list says so" \
   || no "quarantine purge deleted a repo in keep.txt, or list called it due"
 
+# Bash passes a long string to a command through a file in /tmp. With /tmp full, a kept repo must
+# not read as one keep.txt leaves out. Both a long line and a long list are over the 64 KiB a
+# pipe takes. A user namespace gives the run a full /tmp of its own.
+build_fixture; assert_isolated
+Q="$AUDIT_DIR/quarantine"; mkdir -p "$Q/zkeptq1" "$ROOT/full"; touch -d "40 days ago" "$Q/zkeptq1"
+fulltmp(){
+  unshare -Urm bash -c 'mount -t tmpfs -o size=4k tmpfs "$0" && { head -c 8192 /dev/zero > "$0/fill"
+    TMPDIR=$0 "$@"; }' "$ROOT/full" "$@" 2>/dev/null
+}
+if ! fulltmp true; then skip "a full /tmp during a purge (no user namespaces here)"
+else
+  fill=$(printf 'zother%.0s1111111111111111111 ' {1..3000}); bad=""
+  for shape in line list; do
+    if [ "$shape" = line ]; then echo "$fill zkeptq1"; else tr ' ' '\n' <<<"$fill"; echo zkeptq1; fi \
+      > "$AUDIT_DIR/keep.txt"
+    fulltmp "$SCRIPT" quarantine purge >/dev/null
+    [ -d "$Q/zkeptq1" ] || { bad="$bad $shape"; mkdir "$Q/zkeptq1"; touch -d "40 days ago" "$Q/zkeptq1"; }
+  done
+  [ -z "$bad" ] \
+    && ok "a purge with /tmp full keeps what keep.txt lists" \
+    || no "a purge with /tmp full deleted a repo keep.txt lists:$bad"
+fi
+
 # A copy to another disk that is cut short must never pass for the repo: a second restore would
 # leave the half in storage, and the window would then delete the whole one. An object only root
 # can read stops the copy the way a full disk does.
@@ -2764,6 +2787,38 @@ RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
     && [ "$(grep " rad:$last\$" "$RSP_HOME/.stub_policy" | tail -1)" = "block rad:$last" ]; } \
   && ok "the operator's own block on a restored repo stays after a run killed with it in hand" \
   || no "a run lifted the operator's own block on $last"
+
+# The scan and the prompt can take hours. A repo kept, or pushed to, in that time must not go.
+# Nor may one that can no longer be read, or whose check dies, as when memory runs out. This
+# rad makes those changes when the run lists the blocks, after the scan.
+build_fixture; assert_isolated
+cat > "$ROOT/bin/rad-late" <<'LATE'
+#!/usr/bin/env bash
+if [ "$*" = seed ] && [ -d "$RSP_HOME/prune-audit/last-run" ] && [ ! -e "$RSP_HOME/.late" ]; then
+  : > "$RSP_HOME/.late"
+  echo zjunk1 >> "$RSP_HOME/prune-audit/keep.txt"
+  for ref in "zbar8/refs/namespaces/$RSP_NID" ztwoyr3/refs/namespaces/zAnyPeer; do
+    d="$RSP_HOME/storage/${ref%%/*}"
+    GIT_DIR="$d" git update-ref "${ref#*/}/refs/rad/sigrefs" "$(GIT_DIR="$d" git rev-parse refs/rad/id)"
+    GIT_DIR="$d" git pack-refs --all   # as the node's own git gc does
+  done
+  mv "$RSP_HOME/storage/zhexzero27/HEAD" "$RSP_HOME/storage/zhexzero27/HEAD.off"
+fi
+exec "$RSP_HOME/../bin/rad" "$@"
+LATE
+chmod +x "$ROOT/bin/rad-late"
+mkdir "$ROOT/deadcheck"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'case "$*" in *rid=zbig2*plan-sigrefs*) kill -KILL $PPID; sleep 1 ;; esac' \
+  "exec $(command -v awk) \"\$@\"" > "$ROOT/deadcheck/awk"; chmod +x "$ROOT/deadcheck/awk"
+PATH="$ROOT/deadcheck:$PATH" RAD="$ROOT/bin/rad-late" RULES=ABC DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 \
+  "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1; rc=$?
+grep -q '^zbig2' "$AUDIT_DIR"/prune-*.log || rc=unplanned
+{ [ "$rc" = 0 ] && [ -d "$STORAGE/zjunk1" ] && [ -d "$STORAGE/zbar8" ] && [ -d "$STORAGE/zbig2" ] \
+    && [ -d "$STORAGE/ztwoyr3" ] && [ -d "$STORAGE/zhexzero27" ] && [ ! -e "$STORAGE/zhexid23" ] \
+    && ! grep -qE '^block rad:(zjunk1|zbar8|zbig2|ztwoyr3|zhexzero27)$' "$RSP_HOME/.stub_policy"; } \
+  && ok "a repo kept, pushed to or not checked after the scan stays, and the rest goes" \
+  || no "a repo kept, pushed to or not checked after the scan was pruned or blocked (rc=$rc)"
 
 # --- the run cache --- Rules F and G read every repo's contents and reuse their per-repo
 # output between runs. The danger is a verdict resting on evidence that is no longer true.

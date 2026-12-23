@@ -1741,14 +1741,15 @@ nodes_blocked_now() {
 # "quarantine delete ../.." would work.
 is_rid() { [[ $1 =~ ^z[1-9A-HJ-NP-Za-km-z]+$ ]]; }
 # Repo ids in the keep file, parsed as a run parses them. Fails when the file exists but
-# cannot be read, since read as empty it would keep nothing.
+# cannot be read, since read as empty it would keep nothing. Bash may pass a line through a file
+# in /tmp, so a full disk fails it too.
 keep_ids() {
   local line tok toks id
   [ -e "$KEEP_FILE" ] || [ -L "$KEEP_FILE" ] || return 0
   { [ -f "$KEEP_FILE" ] && [ -r "$KEEP_FILE" ]; } || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}; line=${line#$'\xef\xbb\xbf'}
-    read -ra toks <<<"${line%%#*}"
+    read -ra toks <<<"${line%%#*}" || return 1
     for tok in "${toks[@]}"; do
       # 40 characters or more is an identity, which keeps no repo.
       id=${tok#rad:}
@@ -1766,9 +1767,10 @@ storage_seen() {
 # True when quarantined copy $1 may be deleted without the operator naming it: keep list $2
 # does not name it and storage, seen just now, does not hold the repo. If it does, either copy
 # may be half a repo, since a move cut short by 0.10.1 or older leaves one. Storage is checked
-# last, so a disk unmounted in between keeps the copy.
+# last, so a disk unmounted in between keeps the copy. Not grep, whose failure would read as
+# "not listed".
 quar_may_delete() {
-  ! grep -qxF -- "${1##*/}" <<<"$2" && [ ! -e "$STORAGE/${1##*/}" ] && storage_seen
+  [[ $'\n'$2$'\n' != *$'\n'"${1##*/}"$'\n'* ]] && [ ! -e "$STORAGE/${1##*/}" ] && storage_seen
 }
 # Stops what would delete from the quarantine while storage shows no repo.
 quar_need_storage() {
@@ -3806,7 +3808,8 @@ repos_to_read() {                 # $1 = file listing rids the cache already ans
 }
 { printf '#!/usr/bin/env bash\n'; declare -f read_delegates
   printf 'our_nid=%q\n' "$OUR_NID"; printf 'now=%s\n' "$now"
-  printf 'profiles=%q\n' "$tmp/profiles"; cat <<'LIFE'
+  printf 'profiles=%q\n' "$tmp/profiles"
+  printf 'sigrefs_dir=%q\n' "$tmp/sigrefs.d"; cat <<'LIFE'
 # The ref listing goes to a file, since one real repo has 152k refs. It is read for the dates
 # and signed refs, and again for the run cache fingerprint.
 t=$(mktemp) || exit 1
@@ -3828,10 +3831,13 @@ for d; do
   # The same awk lists every node that signed refs here, which only that node can do. The ref
   # name is the last field and holds no space. One awk for both, because this walk reads every
   # repo every run and each process per repo costs about 1ms of CPU.
-  read -r birth last signed < <(awk -v ahead=$(( now + 7 * 86400 )) '
+  # The signed refs themselves go to a file per worker, for spare_reason.
+  read -r birth last signed < <(awk -v ahead=$(( now + 7 * 86400 )) \
+      -v rid="${d##*/}" -v sigrefs="$sigrefs_dir/$$" '
       $1 ~ /^[1-9][0-9]*$/ && length($1) <= 11 && $1 + 0 <= ahead { if (b == "") b = $1; l = $1 }
       $NF ~ /^refs\/namespaces\/[^\/]+\/refs\/rad\/sigrefs$/ {
-        split($NF, p, "/"); signed = signed " " p[3] }
+        split($NF, p, "/"); signed = signed " " p[3]
+        print rid "\t" $(NF-1) " " $NF >> sigrefs }
       END { if (b != "")     printf "%s %s%s\n", b, l, signed
             else if (NR > 0) printf "u u%s\n", signed
             else             printf "0 0%s\n", signed }' \
@@ -3879,6 +3885,7 @@ done
 LIFE
 } > "$tmp/life.sh"
 : > "$tmp/profiles"   # rid, for every repo that has the profile payload or may have it
+mkdir "$tmp/sigrefs.d"
 progress_start "activity" "$nrepos" "$tmp/lives"
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
   | xargs -0r -P "$JOBS" -n 64 "$BASH_BIN" "$tmp/life.sh" > "$tmp/lives" || true
@@ -6965,14 +6972,45 @@ record_left_alone() {
     record_outcome not-pruned "$1"
   fi
 }
+cat "$tmp"/sigrefs.d/* 2>/dev/null \
+  | awk -F'\t' 'FILENAME == ARGV[1] { plan[$1] = 1; next } $1 in plan' \
+        "$tmp/plan.sorted" - > "$tmp/plan-sigrefs" || true
+# Why repo $1, planned as $2, stays after all. Asked right before it goes, since the scan and
+# the prompt can take hours. The junk-name (A), size (B) and stale (C) rules prune what nobody
+# pushes to, so new signed refs undo their verdict. The audit log would record those refs as
+# already seen, so the undo would never bring the repo back for them. The refs are compared with
+# those the scan read, since the node packs refs, which hides when each was written. A check
+# that fails keeps the repo. Prints nothing when the plan still holds.
+spare_reason() {
+  local rid=$1 reason=$2 kept signed
+  kept=$(keep_ids) || { echo "$KEEP_FILE cannot be read any more"; return; }
+  # Not grep, whose failure would read as "not listed".
+  if [[ $'\n'$kept$'\n' == *$'\n'"$rid"$'\n'* ]]; then echo "$KEEP_FILE lists it now"; return; fi
+  signed=$(GIT_DIR="$STORAGE/$rid" git for-each-ref --format='%(objectname) %(refname)' \
+             'refs/namespaces/*/refs/rad/sigrefs' 2>/dev/null) \
+    || { echo "could not check it for new pushes"; return; }
+  # The scan leaves out every repo this node signed, so one it signed now is new.
+  if [[ $signed == *" refs/namespaces/$OUR_NID/refs/rad/sigrefs"* ]]; then
+    echo "this node has pushed to it"
+    return
+  fi
+  case $reason in junk-*|size-outlier|stale) ;; *) return ;; esac
+  awk -F'\t' -v rid="$rid" '
+      FILENAME == ARGV[1] { if ($1 == rid) seen[$2] = 1; next }
+      $0 != "" && !($0 in seen) { new = 1 }
+      END { if (new) print "a peer pushed to it since the scan" }' \
+      "$tmp/plan-sigrefs" - <<<"$signed" \
+    || echo "could not check it for new pushes"
+}
 deleted=0
+nspared=0
 undated=0
 # One line per repo really gone from storage, for the ticker. Counting attempts would show a
 # full count above the WARN below.
 : > "$tmp/pruned"
 ticks_ok=1
 progress_start "pruning" "$nplan" "$tmp/pruned"
-while IFS=$'\t' read -r rid _; do
+while IFS=$'\t' read -r rid _ _ _ reason _; do
   # Emptied per repo, so a silent failure is not reported with the last repo's message. If
   # $tmp is unwritable, the redirections below fail too and no repo is touched.
   : > "$tmp/prune-err" 2>/dev/null || true
@@ -6980,6 +7018,13 @@ while IFS=$'\t' read -r rid _; do
   # from it may point outside storage.
   if ! is_rid "$rid"; then
     progress_warn "#   SKIP not a repo id, left alone: $STORAGE/$rid"
+    continue
+  fi
+  spare=$(spare_reason "$rid" "$reason") || spare="could not check it"
+  if [ -n "$spare" ]; then
+    nspared=$((nspared+1))
+    progress_warn "#   SKIP $rid stays in storage: $spare"
+    record_left_alone "$rid"
     continue
   fi
   # Who can bring the repo back by pushing, and what each had pushed, read while it is still
@@ -7057,12 +7102,13 @@ fi
 
 # The audit log was written from the plan, so failed deletions must be said here, or the
 # log claims disk that was never reclaimed.
-[ "$deleted" = "$nplan" ] || {
+nfailed=$((nplan - nspared - deleted))
+[ "$nfailed" = 0 ] || {
   if [ "$ticks_ok" = 1 ]; then
-    echo "# WARN $((nplan - deleted)) of $nplan deletions failed;" \
+    echo "# WARN $nfailed of $nplan deletions failed;" \
          "${gone_gib} of the planned ${gib} GiB left storage." >&2
   else
-    echo "# WARN $((nplan - deleted)) of $nplan deletions failed;" \
+    echo "# WARN $nfailed of $nplan deletions failed;" \
          "less than the planned ${gib} GiB left storage." >&2
   fi
   echo "# The audit log lists the plan, not what got deleted." >&2
@@ -7134,7 +7180,7 @@ fi
   || echo "# $nheld repo(s) held back are still in storage; see HELD BACK above." >&2
 # A failed removal, lift or block each wants a person sooner than a held-back rule, so it
 # wins over exit 4.
-[ "$deleted" = "$nplan" ] || exit 1
+[ "$nfailed" = 0 ] || exit 1
 [ "$undo_failed" = 0 ] || exit 1
 [ "$block_failed" = 0 ] || exit 1
 # Non-zero so an unattended caller sees verdicts waiting on a human. Not 3, which means the
