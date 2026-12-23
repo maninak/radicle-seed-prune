@@ -1838,17 +1838,46 @@ still_critical() {
     | awk -v c="$crit_free" 'NR == 2 && $4 ~ /^-?[0-9]+$/ && $4 * 1024 <= c { y = 1 }
                              END { exit !y }'
 }
+# How many repos this run's purges could not delete in full, so the run exits 1.
+purge_failed=0
 # Deletes what is past its window. An --apply run calls it once nothing can stop the run, so
-# a run that stops leaves the quarantine as it found it.
+# a run that stops leaves the quarantine as it found it. A copy still here that this run failed
+# or put off bringing back stays, with a new window for later runs to try again. Nothing goes
+# while the run cannot tell which copies are due back. With the disk at the critical threshold
+# they all go, since the scan counted them as freed, and keeping them would cost the copies
+# still in their window next.
 quar_purge_expired() {
   [ "$QUARANTINE" = 1 ] || return 0
-  local d purged=0
+  local d purged=0 failed=0 blind=$undo_blind stay=0 due_back
+  due_back=$(awk -F'\t' '$2 ~ /^unblock/ && $8 == "quarantined" { print $1 }' "$tmp/undo-states")
+  if [ "$DISK_AWARE" = 1 ] && quar_gives_room \
+     && awk -v a="$(free_after_purge 0)" -v c="$crit_free" 'BEGIN{exit !(a <= c)}' \
+     && still_critical; then
+    due_back=""; blind=0
+  fi
+  for d in $due_back; do
+    [ -d "$quar/$d" ] || continue
+    touch -c -d "@$now" -- "$quar/$d" 2>/dev/null \
+      || echo "# WARN rad:$d is due back from the quarantine but kept its old date, so" \
+              "'$SELF_CMD quarantine purge' may delete it." >&2
+  done
   while IFS= read -r d; do
-    drop_repo "$d" && purged=$((purged+1))
+    if [[ $'\n'$due_back$'\n' == *$'\n'"${d##*/}"$'\n'* ]]; then continue
+    elif [ "$blind" = 1 ]; then stay=$((stay+1))
+    elif drop_repo "$d"; then purged=$((purged+1))
+    else failed=$((failed+1)); fi
   done < <(quar_purgeable due)
+  [ "$stay" = 0 ] || echo "# WARN this run could not tell which repos are due back (see above)," \
+                          "so $stay quarantined repo(s) past their window stay for a later run." >&2
+  quar_purge_failed "$failed"
   [ "$purged" = 0 ] || echo "# purged $purged repo(s) out of quarantine after" \
                             "${QUARANTINE_DAYS}d; they are gone for good now."
   return 0
+}
+quar_purge_failed() {
+  [ "$1" != 0 ] || return 0
+  purge_failed=$((purge_failed + $1))
+  echo "# WARN could not delete $1 repo(s) in the quarantine, see above." >&2
 }
 # Ignores the window once free space hits the critical threshold, since a full disk cannot
 # afford recovery copies. A quarantine whose deletion gives storage no room, such as one on
@@ -1869,6 +1898,7 @@ quar_purge_all_if_critical() {
     else failed=$((failed+1)); fi
   done
   [ $((purged + stay + failed)) != 0 ] || return 0
+  quar_purge_failed "$failed"
   if [ $((stay + failed)) = 0 ]; then
     echo "# disk is at the critical free-space threshold: emptied the whole quarantine ($purged)."
   else
@@ -2108,6 +2138,9 @@ if [ "$CMD" = quarantine ]; then
       # The same window a prune run applies, on demand.
       npurge=0
       quar_need_storage
+      keep_ids >/dev/null \
+        || { echo "# cannot read $KEEP_FILE, so nothing is deleted from the quarantine." >&2
+             exit 5; }
       quar_warn_both
       while IFS= read -r d; do
         if drop_repo "$d"; then npurge=$((npurge+1)); else verb_rc=1; fi
@@ -2979,7 +3012,8 @@ for f in "$AUDIT_DIR"/prune-*.log; do
 done
 [ "$nlogunread" = 0 ] \
   || echo "# WARN cannot read $nlogunread audit log(s) in $AUDIT_DIR; the blocks they" \
-          "record are lifted, or kept, as if those runs never happened." >&2
+          "record are lifted, or kept, as if those runs never happened. Make them readable, or" \
+          "delete what is past its window with: $SELF_CMD quarantine purge" >&2
 # rid \t pruned-for verdict, for every repo an earlier undo let back.
 undo_lifted_before() {
   local f logs=()
@@ -3042,16 +3076,23 @@ blocked_now() {
          if (rid != "" && (f[n] == "block" || f[n - 1] == "block")) print rid }' \
     "$tmp/seed-list" | sort -u
 }
+# 1 when this run cannot tell which quarantined copies are due back, so it purges none.
+undo_blind=0
+if [ "$UNDO" = 1 ] && [ "$deny_unreadable" = 1 ] && [ -s "$tmp/undo-fold" ]; then undo_blind=1; fi
+if [ "$UNDO" = 1 ] && [ "$nlogunread" != 0 ]; then undo_blind=1; fi
 # A failed or empty listing lifts nothing: only a block seen standing is lifted.
 : > "$tmp/undo-blocked"
 if [ "$UNDO" = 1 ] && [ "$deny_unreadable" = 0 ] && [ -s "$tmp/undo-fold" ]; then
   if blocked_now > "$tmp/undo-blocked"; then
     # Once every block in the logs is lifted or someone else's, an empty listing is expected.
     nliftable=$(awk -F'\t' '$7 != 1' "$tmp/undo-fold" | wc -l)
-    [ -s "$tmp/undo-blocked" ] || [ "$nliftable" = 0 ] \
-      || echo "# WARN '$RAD seed' listed no blocked repo, while the audit logs name" \
-              "$nliftable repo(s) rad-prune pruned and blocked. No block is lifted this run." >&2
+    if [ ! -s "$tmp/undo-blocked" ] && [ "$nliftable" != 0 ]; then
+      undo_blind=1
+      echo "# WARN '$RAD seed' listed no blocked repo, while the audit logs name" \
+           "$nliftable repo(s) rad-prune pruned and blocked. No block is lifted this run." >&2
+    fi
   else
+    undo_blind=1
     echo "# WARN '$RAD seed' failed, so no block is lifted this run:" \
          "$(head -c 200 "$tmp/seed-err" | LC_ALL=C tr -c '[:print:]' ' ')" >&2
   fi
@@ -3152,6 +3193,7 @@ undo_revival() {
     return 0
   fi
   if [ ! -r "$nodedb" ]; then
+    undo_blind=1
     echo "# WARN cannot read $nodedb; a repo pruned for inactivity stays blocked when" \
          "someone pushes to it again." >&2
     return 0
@@ -3162,6 +3204,7 @@ undo_revival() {
          "select count(*), coalesce(sum(repo like 'rad:z%' and node like 'z6Mk%'), 0)
           from announcements where type = 'refs';" \
          > "$tmp/undo-spelling" 2> "$tmp/undo-sql-err"; then
+    undo_blind=1
     echo "# WARN could not read $nodedb, so this run unblocks no repo for a push:" \
          "$(head -c 200 "$tmp/undo-sql-err" | LC_ALL=C tr -c '[:print:]' ' ')" >&2
     return 0
@@ -3169,6 +3212,7 @@ undo_revival() {
   local nall nspelled
   IFS=$'\t' read -r nall nspelled < "$tmp/undo-spelling"
   if [ "${nall:-0}" -gt 0 ] && [ "${nspelled:-0}" = 0 ]; then
+    undo_blind=1
     echo "# WARN $nodedb spells repos and nodes in a way this version does not read, so" \
          "this run unblocks no repo for a push." >&2
     return 0
@@ -3179,7 +3223,8 @@ undo_revival() {
     "select c.rid, a.node, strftime('%s', c.at), a.timestamp, hex(a.message)
      from cand c join announcements a on a.repo = 'rad:' || c.rid and a.type = 'refs';" \
     > "$tmp/undo-ann" 2> "$tmp/undo-sql-err" \
-    || { echo "# WARN could not read $nodedb, so this run unblocks no repo for a push:" \
+    || { undo_blind=1
+         echo "# WARN could not read $nodedb, so this run unblocks no repo for a push:" \
               "$(head -c 200 "$tmp/undo-sql-err" | LC_ALL=C tr -c '[:print:]' ' ')" >&2
          return 0; }
   [ -s "$tmp/undo-ann" ] || return 0
@@ -3189,6 +3234,7 @@ undo_revival() {
                      for (i = 45; i < 49; i++) n = n * 16 + index(hexd, substr($5, i, 1)) - 1
                      if (length($5) >= 48 + n * 108) ok = 1 }
                    END { exit !ok }' "$tmp/undo-ann"; then
+    undo_blind=1
     echo "# WARN none of the refs announcements in $nodedb read as this version expects, so" \
          "this run unblocks no repo for a push." >&2
     return 0
@@ -6847,6 +6893,7 @@ if [ "$nplan" = 0 ]; then
   echo "# nothing to prune"
   # A lift that failed leaves a repo blocked that should not be, which wants a person.
   [ "$undo_failed" = 0 ] || exit 1
+  [ "$purge_failed" = 0 ] || exit 1
   [ "$block_failed" = 0 ] || exit 1
   exit 0
 fi
@@ -6948,6 +6995,7 @@ if [ "$nplan" = 0 ]; then
   malware_block_named
   echo "# nothing pruned: every verdict in the plan was held back (see HELD BACK above)." >&2
   [ "$undo_failed" = 0 ] || exit 1
+  [ "$purge_failed" = 0 ] || exit 1
   [ "$block_failed" = 0 ] || exit 1
   exit 4
 fi
@@ -7127,7 +7175,16 @@ while IFS=$'\t' read -r rid _ _ _ reason _; do
           # The tool's message names the path; the rid is the fallback for a silent failure.
           err=$(head -1 "$tmp/prune-err" 2>/dev/null) || true
           progress_warn "#   WARN quarantine failed: ${err:-$rid}"
-          record_outcome prune-failed "$rid"
+          # A push just showed the repo is alive, so a block this run made comes off again.
+          if grep -q ' changed while it was copied' "$tmp/prune-err" \
+             && [ "$was_blocked_ok" = 1 ] \
+             && { grep -qxF -- "$rid" "$tmp/blocked-before"; [ $? = 1 ]; } \
+             && "$RAD" unseed "rad:$rid" >/dev/null 2>&1; then
+            record_outcome not-pruned "$rid"
+            progress_warn "#   $rid has no seeding policy now. To seed it: rad seed rad:$rid"
+          else
+            record_outcome prune-failed "$rid"
+          fi
         fi
       else
         drop_repo "$d" 2>"$tmp/prune-err" || true
@@ -7247,10 +7304,11 @@ if [ "$RESTART" = 0 ] && [ "$deleted" -gt 0 ] \
 fi
 [ "$nheld" = 0 ] \
   || echo "# $nheld repo(s) held back are still in storage; see HELD BACK above." >&2
-# A failed removal, lift or block each wants a person sooner than a held-back rule, so it
+# A failed removal, lift, purge or block each wants a person sooner than a held-back rule, so it
 # wins over exit 4.
 [ "$nfailed" = 0 ] || exit 1
 [ "$undo_failed" = 0 ] || exit 1
+[ "$purge_failed" = 0 ] || exit 1
 [ "$block_failed" = 0 ] || exit 1
 # Non-zero so an unattended caller sees verdicts waiting on a human. Not 3, which means the
 # caps stopped the whole run.

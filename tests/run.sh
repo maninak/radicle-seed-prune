@@ -2598,6 +2598,29 @@ else
     || no "delete --all or list hid a repo that could not be deleted (rc=$rc)"
 fi
 
+# The same for a run's own purge, whichever way the run ends.
+if [ "$(id -u)" = 0 ]; then skip "a run that cannot purge a repo (runs as root)"
+else
+  bad=""
+  for end in nothing-planned critical all-held pruned; do
+    build_fixture; assert_isolated
+    Q="$AUDIT_DIR/quarantine"; mkdir -p "$Q/zstuck1/objects/aa"; chmod 555 "$Q/zstuck1/objects"
+    [ "$end" = critical ] || touch -d "40 days ago" "$Q/zstuck1"
+    knobs=(RULES=H DISK_AWARE=0)
+    case $end in
+      critical) knobs=(RULES=H DISK_AWARE=1 PRESSURE_CRIT_PCT=100 PRESSURE_CRIT_GB=999999) ;;
+      all-held) for i in 1 2 3 4; do past_run "$i"; done; knobs=(RULES=A RATCHET_FLOOR=0) ;;
+      pruned)   knobs=(RULES=A) ;;
+    esac
+    env "${knobs[@]}" "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >"$ROOT/stuck.out" 2>&1; rc=$?
+    chmod -R u+w "$Q"
+    { [ "$rc" = 1 ] && grep -q "$Q/.zstuck1" "$ROOT/stuck.out"; } || bad="$bad $end:rc=$rc"
+  done
+  [ -z "$bad" ] \
+    && ok "an --apply run that could not purge a quarantined repo exits 1, however it ends" \
+    || no "an --apply run hid a purge that failed:$bad"
+fi
+
 # Every verb builds a path from its argument, so one that is no repo id must never reach rm or
 # mv.
 build_fixture; assert_isolated
@@ -2628,6 +2651,15 @@ out=$("$SCRIPT" quarantine purge 2>&1)
 { [ -d "$Q/zkeptq1" ] && grep -qE '^zkeptq1 .* kept +-$' <<<"$listed"; } \
   && ok "quarantine purge keeps a repo in keep.txt past its window, and list says so" \
   || no "quarantine purge deleted a repo in keep.txt, or list called it due"
+
+# A keep file that cannot be read may name any repo, so a purge says it did nothing.
+build_fixture; assert_isolated
+Q="$AUDIT_DIR/quarantine"; mkdir -p "$Q/zexpq1"; touch -d "40 days ago" "$Q/zexpq1"
+mkdir "$AUDIT_DIR/keep.txt"
+"$SCRIPT" quarantine purge >/dev/null 2>&1; rc=$?
+{ [ "$rc" = 5 ] && [ -d "$Q/zexpq1" ]; } \
+  && ok "quarantine purge exits 5 and deletes nothing when keep.txt cannot be read" \
+  || no "quarantine purge hid that it could not read keep.txt (rc=$rc)"
 
 # Bash passes a long string to a command through a file in /tmp. With /tmp full, a kept repo must
 # not read as one keep.txt leaves out. Both a long line and a long list are over the 64 KiB a
@@ -2685,9 +2717,10 @@ else
     || no "a restore stopped halfway over an original it could not delete (rc=$rc)"
   chmod -R u+w "$XDISK" "$STORAGE"
 
+  mkdir "$ROOT/unlock"
   # Whoever deletes run.lock lets a second run in, which sweeps or writes this same copy.
   if command -v flock >/dev/null 2>&1; then
-    mv "$STORAGE/ztwoyr3" "$Q/ztwoyr3"; mkdir "$ROOT/unlock"
+    mv "$STORAGE/ztwoyr3" "$Q/ztwoyr3"
     printf '%s\n' '#!/usr/bin/env bash' "$(command -v cp) \"\$@\"; rc=\$?" \
       "case \"\$*\" in *ztwoyr3.rad-prune) rm -f '$AUDIT_DIR/run.lock' ;; esac" \
       'exit $rc' > "$ROOT/unlock/cp"; chmod +x "$ROOT/unlock/cp"
@@ -2698,6 +2731,79 @@ else
   else
     skip "a copy made while run.lock is deleted (flock is not installed)"
   fi
+
+  # The node takes a push while the copy is under way. The original then holds what the copy
+  # does not. The push reaches zbig2 once cp is done, or makes cp fail. In the last three the
+  # copy has its name already, so both stay: refs of the original are lost, git fails once
+  # after a push, or a push comes.
+  bad=""; side=refs/namespaces/z6Mkside/refs/heads/master
+  GIT_DIR="$STORAGE/zbig2" git update-ref $side master
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "if [ -e '$ROOT/failgit' ] && [ \"\$GIT_DIR\" = '$STORAGE/zbig2' ]; then rm '$ROOT/failgit'; exit 1; fi" \
+    "exec $(command -v git) \"\$@\"" > "$ROOT/unlock/git"; chmod +x "$ROOT/unlock/git"
+  for when in copied failed lost nogit named; do
+    push="GIT_DIR='$STORAGE/zbig2' $(command -v git) update-ref refs/heads/late master"
+    end='exit $rc'; tool='mv'; at='*zbig2.rad-prune*quarantine/zbig2'; both=1
+    case $when in
+      copied) tool='cp'; at='*zbig2.rad-prune'; both=0 ;;
+      failed) tool='cp'; at='*zbig2.rad-prune'; both=0; end='exit 1' ;;
+      lost)   push="GIT_DIR='$STORAGE/zbig2' $(command -v git) update-ref -d $side" ;;
+      nogit)  push="$push; : > '$ROOT/failgit'" ;;
+    esac
+    [ "$both" = 0 ] || rm -f "$ROOT/unlock/cp"
+    printf '%s\n' '#!/usr/bin/env bash' "$(command -v $tool) \"\$@\"; rc=\$?" \
+      "case \"\$*\" in $at) $push; $end ;; esac" 'exit $rc' > "$ROOT/unlock/$tool"
+    chmod +x "$ROOT/unlock/$tool"
+    # A red pass may have moved it.
+    [ -d "$STORAGE/zbig2" ] || mv "$Q/zbig2" "$STORAGE/zbig2"
+    rm -rf "$Q/zbig2"; : > "$RSP_HOME/.stub_policy"
+    GIT_DIR="$STORAGE/zbig2" git update-ref $side master
+    GIT_DIR="$STORAGE/zbig2" git update-ref -d refs/heads/late; touch -d '40 days ago' "$STORAGE/zbig2"
+    PATH="$ROOT/unlock:$PATH" RULES=B DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply \
+      </dev/null >"$ROOT/both.out" 2>&1; rc=$?
+    ref=refs/heads/late; [ "$when" != lost ] || ref=refs/heads/master
+    { [ "$rc" = 1 ] && GIT_DIR="$STORAGE/zbig2" git rev-parse -q --verify $ref >/dev/null \
+        && [ ! -e "$Q/.zbig2.rad-prune" ] \
+        && grep -q '^# not-pruned: rad:zbig2$' "$(ls -t "$AUDIT_DIR"/prune-*.log | head -1)" \
+        && ! "$HERE/rad-stub" seed | grep -q 'zbig2.*block'; } || bad="$bad $when:rc=$rc"
+    if [ "$both" = 0 ]; then [ ! -e "$Q/zbig2" ] || bad="$bad $when:copy"
+    else
+      { GIT_DIR="$Q/zbig2" git rev-parse -q --verify $side >/dev/null \
+          && grep -q "WARN quarantine failed: .*$Q/zbig2" "$ROOT/both.out"; } || bad="$bad $when:copy"
+    fi
+  done
+  [ -z "$bad" ] \
+    && ok "a repo that changes while it is copied to another disk stays in storage, unblocked" \
+    || no "a change during a copy between disks was deleted or left blocked:$bad"
+  # The last pass left zbig2 in both places. Past its window, no command may take either.
+  touch -d '40 days ago' "$Q/zbig2" "$STORAGE/zbig2"
+  RULES=B DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >"$ROOT/both.out" 2>&1
+  "$SCRIPT" quarantine purge >/dev/null 2>&1
+  "$SCRIPT" quarantine restore zbig2 >/dev/null 2>&1; rc=$?
+  { [ "$rc" = 1 ] && grep -q 'WARN zbig2 is in storage and in the quarantine' "$ROOT/both.out" \
+      && GIT_DIR="$STORAGE/zbig2" git rev-parse -q --verify refs/heads/late >/dev/null \
+      && GIT_DIR="$Q/zbig2" git rev-parse -q --verify master >/dev/null; } \
+    && ok "a repo a move left in both places outlives the next run, a purge and a restore" \
+    || no "a repo a move left in both places lost a copy, or went unnamed (rc=$rc)"
+  rm -rf "$Q/zbig2"
+  # An original that vanishes once the copy has its name, as when somebody deletes it, is no push.
+  mkdir "$ROOT/vanish"; mv "$STORAGE/zfresh4" "$Q/"
+  printf '%s\n' '#!/usr/bin/env bash' "$(command -v mv) \"\$@\"; rc=\$?" \
+    "case \"\$*\" in *zfresh4.rad-prune*storage/zfresh4) rm -rf '$Q/zfresh4' ;; esac" \
+    'exit $rc' > "$ROOT/vanish/mv"; chmod +x "$ROOT/vanish/mv"
+  PATH="$ROOT/vanish:$PATH" "$SCRIPT" quarantine restore zfresh4 >/dev/null 2>&1
+  [ -d "$STORAGE/zfresh4" ] \
+    && ok "a copy whose original vanishes right after it is complete stays" \
+    || no "a restore deleted the only copy left of a repo"
+  # With the block list unreadable the block may be the operator's own, so it stays.
+  GIT_DIR="$STORAGE/zbig2" git update-ref -d refs/heads/late; undo_block zbig2
+  touch -d '40 days ago' "$STORAGE/zbig2"
+  PATH="$ROOT/unlock:$PATH" RSP_SEED_LIST_FAIL=1 RULES=B DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 \
+    "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+  { GIT_DIR="$STORAGE/zbig2" git rev-parse -q --verify refs/heads/late >/dev/null \
+      && "$HERE/rad-stub" seed | grep -q 'zbig2.*block'; } \
+    && ok "a push during a copy lifts no block the run cannot tell is its own" \
+    || no "a push during a copy lifted a block that may be the operator's"
 
   # Without flock nothing keeps a second command out while a copy is under way. Here a purge
   # runs just after the copy of zhexid23 is complete, before it has its name.
@@ -2770,6 +2876,28 @@ for sig in KILL TERM; do
     && ok "a block left by a run stopped with SIG$sig is lifted once the repo is kept" \
     || no "a block left by a run stopped with SIG$sig was not lifted (left=$left)"
 done
+
+# A repo nobody has touched for longer than the window must get its whole window even if the run
+# dies right after moving it.
+build_fixture; assert_isolated
+touch -d "40 days ago" "$STORAGE/zjunk1"; mkdir "$ROOT/killshim"
+printf '%s\n' '#!/usr/bin/env bash' "$(command -v mv) \"\$@\"; rc=\$?" \
+  'case "$*" in *storage/zjunk1*quarantine/zjunk1) kill -KILL $PPID; sleep 1 ;; esac' \
+  'exit $rc' > "$ROOT/killshim/mv"; chmod +x "$ROOT/killshim/mv"
+{ PATH="$ROOT/killshim:$PATH" RULES=A setsid -w "$SCRIPT" --apply </dev/null; } >/dev/null 2>&1
+[ -d "$AUDIT_DIR/quarantine/zjunk1" ]; left=$?
+RULES=H DISK_AWARE=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1; rc=$?
+{ [ "$left" = 0 ] && [ "$rc" = 0 ] && [ -d "$AUDIT_DIR/quarantine/zjunk1" ]; } \
+  && ok "a repo quarantined by a run killed right after the move keeps its undo window" \
+  || no "a repo quarantined by a run killed right after the move was purged by the next (left=$left rc=$rc)"
+# A move that fails leaves the date alone, or the repo would pass for one still arriving.
+touch -d "40 days ago" "$STORAGE/zbar8"; was=$(stat -c %Y "$STORAGE/zbar8")
+printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in *storage/zbar8*) exit 1 ;; esac' \
+  "exec $(command -v mv) \"\$@\"" > "$ROOT/killshim/mv"
+PATH="$ROOT/killshim:$PATH" RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1; rc=$?
+{ [ "$rc" = 1 ] && [ "$(stat -c %Y "$STORAGE/zbar8")" = "$was" ]; } \
+  && ok "a repo that could not be moved keeps its own date" \
+  || no "a failed move changed the date of the repo it left in storage (rc=$rc)"
 
 # The same for a run stopped right after it moved a kept repo back, before it lifted the block.
 build_fixture; assert_isolated
@@ -4701,6 +4829,46 @@ DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/de
   && ok "the next run judges a repo back from the quarantine, and keeps none" \
   || no "a repo back from the quarantine went unjudged, or landed on the keep list"
 
+# A copy due back is what the lift needs, so a run that could not bring it back must not purge it,
+# and it gets a new window for later runs to try again. zjunk1 is past its window but not due back.
+bad=""
+for how in unseed move list nodedb log; do
+  build_fixture; assert_isolated
+  Q="$AUDIT_DIR/quarantine"; mkdir -p "$Q" "$ROOT/nomove"
+  mv "$STORAGE/zbwid9" "$STORAGE/zjunk1" "$Q/"; touch -d '40 days ago' "$Q/zbwid9" "$Q/zjunk1"
+  if [ "$how" = nodedb ]; then
+    command -v sqlite3 >/dev/null 2>&1 || continue
+    push_lifted zbwid9:2000; echo garbage > "$RSP_HOME/node/node.db"
+  else
+    undo_row zbwid9 2000 media-dump | undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=0%'
+    undo_block zbwid9
+  fi
+  printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in *quarantine/zbwid9*storage/zbwid9) exit 1 ;; esac' \
+    "exec $(command -v mv) \"\$@\"" > "$ROOT/nomove/mv"; chmod +x "$ROOT/nomove/mv"
+  how_env=(X=1)
+  case $how in
+    unseed) how_env=(RSP_UNSEED_FAIL=1) ;;
+    list)   how_env=(RSP_SEED_LIST_FAIL=1) ;;
+    # Not yet past its window, but a purge tomorrow must not take it either.
+    move)   how_env=(PATH="$ROOT/nomove:$PATH"); touch -d '6 days ago' "$Q/zbwid9" ;;
+    # Root reads it anyway.
+    log)    [ "$(id -u)" != 0 ] || continue; chmod 000 "$AUDIT_DIR"/prune-*.log ;;
+  esac
+  env RULES=H DISK_AWARE=0 "${how_env[@]}" "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+  # With the block list, node.db or a log unreadable, no copy can be told from one due back.
+  case $how in list|nodedb|log)
+    { [ -d "$Q/zbwid9" ] && [ -d "$Q/zjunk1" ]; } || bad="$bad $how"; continue ;;
+  esac
+  { [ -d "$Q/zbwid9" ] && [ ! -e "$Q/zjunk1" ]; } || bad="$bad $how"
+  [ -n "$(find "$Q/zbwid9" -maxdepth 0 -mmin -60)" ] || bad="$bad $how:date"
+  "$SCRIPT" quarantine purge >/dev/null 2>&1; [ -d "$Q/zbwid9" ] || bad="$bad $how:later"
+  RULES=H DISK_AWARE=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+  [ -d "$STORAGE/zbwid9" ] || bad="$bad $how:retry"
+done
+[ -z "$bad" ] \
+  && ok "a quarantined copy whose lift failed outlives its window, and the next run brings it back" \
+  || no "a run purged the copy it had failed to bring back:$bad"
+
 # Revival: a repo pruned as left alone comes back when one of its delegates pushes. The node
 # signs nothing for anyone else, so only a node announcing its own refs counts. These leave the
 # block: a stranger relaying the delegate's refs, refs the delegate already had at the prune,
@@ -4907,6 +5075,56 @@ elif [ "$avail_gb" -ge 3 ]; then
   fi
 else
   skip "the B or C lift headroom (under 3 GB free here)"
+fi
+
+# A lift that waits for room keeps its copy too. With the relaxed threshold at
+# the whole disk there is room for no lift, and the critical one is far off.
+build_fixture; assert_isolated
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  skip "a waiting lift's quarantined copy (sqlite3 is not installed)"
+else
+  Q="$AUDIT_DIR/quarantine"; mkdir -p "$Q"; mv "$STORAGE/zbwid9" "$Q/"
+  touch -d '40 days ago' "$Q/zbwid9"
+  push_lifted zbwid9:2000
+  DISK_AWARE=1 PRESSURE_RELAX_PCT=100 PRESSURE_RELAX_GB=999999 PRESSURE_CRIT_PCT=0 PRESSURE_CRIT_GB=0 \
+    RULES=H "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+  { [ "$(undo_state zbwid9)" = unblock-later ] && [ -d "$Q/zbwid9" ]; } \
+    && ok "a quarantined copy whose lift waits for room outlives its window" \
+    || no "a run purged a copy whose lift it had put off ($(undo_state zbwid9))"
+
+  # What stays is not free space. This df shows 10 GB free and this du makes the copy 4 GB, so
+  # the critical threshold of 12 GB sits between now and after the purge. Keeping the copy
+  # would empty the rest, so it goes, and zbar8, in its window, stays.
+  mv "$STORAGE/zbar8" "$Q/"; touch "$Q/zbar8"
+  touch -d '40 days ago' "$Q/zbwid9"; mkdir "$ROOT/bigdu"
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "$(command -v du) \"\$@\" | awk -F'\t' -v OFS='\t' '\$2 ~ /quarantine.zbwid9\$/ { \$1 += 4e9 } 1'" \
+    > "$ROOT/bigdu/du"
+  printf '#!/bin/sh\necho h; echo "fake 97656250 87890625 9765625 90%% /"\n' > "$ROOT/bigdu/df"
+  printf '#!/bin/sh\nexit 1\n' > "$ROOT/bigdu/findmnt"; chmod +x "$ROOT"/bigdu/*
+  full=(PATH="$ROOT/bigdu:$PATH" DISK_AWARE=1 PRESSURE_RELAX_PCT=100 PRESSURE_RELAX_GB=999999 \
+        PRESSURE_CRIT_PCT=100 PRESSURE_CRIT_GB=12 RULES=H)
+  env "${full[@]}" "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+  { [ "$(undo_state zbwid9)" = unblock-later ] && [ ! -e "$Q/zbwid9" ] && [ -d "$Q/zbar8" ]; } \
+    && ok "on a full disk a copy past its window goes, and not one still in it" \
+    || no "a full disk kept a copy past its window or cost one still in it ($(undo_state zbwid9))"
+
+  # The scan can take hours. Space somebody freed meanwhile means the disk is full no more. This
+  # df shows 90 GB free once du has started on the sizes.
+  printf '#!/bin/sh\necho h; if [ -e "%s" ]; then echo "fake 97656250 9765625 87890625 10%% /"\n%s\n' \
+    "$ROOT/scanning" 'else echo "fake 97656250 87890625 9765625 90% /"; fi' > "$ROOT/bigdu/df"
+  printf '#!/bin/sh\n: > "%s"\nexec %s "$@"\n' "$ROOT/scanning" "$(command -v du)" > "$ROOT/bigdu/du"
+  bad=""
+  for copy in due waiting; do
+    rm -rf "$Q/zbwid9" "$Q/zbar8" "$ROOT/scanning"
+    if [ "$copy" = due ]; then crit=12; mkdir "$Q/zbwid9"; touch -d '40 days ago' "$Q/zbwid9"
+    else crit=20; mkdir "$Q/zbar8"; fi
+    env "${full[@]}" PRESSURE_CRIT_GB=$crit "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+    [ -n "$(ls "$Q")" ] || bad="$bad $copy"
+  done
+  [ -z "$bad" ] \
+    && ok "a disk that was full only when the run began costs no quarantined copy" \
+    || no "a run emptied the quarantine for a disk that is full no more:$bad"
 fi
 
 # Every repo coming back takes room, so the push lifts after a second size (B) or stale (C)
