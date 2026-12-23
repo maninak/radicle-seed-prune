@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format is based on 
 
 - **Small profiles are no longer pruned for a junk name, their age or their picture** ([details](./README.md#rules)). A profile is a repo whose identity document has the payload `dev.radicle.actor`, which holds a user's name and picture. The junk-name (A), stale (C) and media (F) rules skip one of up to 50 MiB on disk, the media rule (F) only while it holds at most 4 MiB of its delegates' media, and the spam-batch rule (D) skips one whose name is only digits or hex. A run prints how many were skipped.
 
+### Fixed
+
+- **`quarantine restore`, `delete` and `purge` exit 1 when they could not do all they were asked.** They used to exit 0. Running `restore` again now finishes one that failed after the repo was back in storage.
+
 ## [0.10.1] - 2026-12-19
 
 ### Fixed

@@ -1739,6 +1739,8 @@ print_restart_hint() {
 }
 
 if [ "$CMD" = quarantine ]; then
+  # 1 once a repo could not be restored or deleted in full.
+  verb_rc=0
   case "$QVERB" in
     list)
       found=0; total_bytes=0
@@ -1834,15 +1836,16 @@ if [ "$CMD" = quarantine ]; then
       fi
       for rid in "${QARGS[@]}"; do
         rid=${rid#rad:}
-        is_rid "$rid" || { echo "# not a repo id: $rid" >&2; continue; }
-        [ -d "$quar/$rid" ] || { echo "# not in quarantine: $rid" >&2; continue; }
-        # A repo moved back by hand is still unseeded, blocked and condemned, so only the move
-        # is skipped. Everything after it is idempotent.
+        is_rid "$rid" || { echo "# not a repo id: $rid" >&2; verb_rc=1; continue; }
+        # A repo moved back by hand, or by a restore that then failed, is still unseeded,
+        # blocked and condemned, so only the move is skipped. Everything after it is idempotent.
+        [ -d "$quar/$rid" ] || { [ -d "$STORAGE/$rid" ] && [ -n "$(pruned_as "$rid")" ]; } \
+          || { echo "# not in quarantine: $rid" >&2; verb_rc=1; continue; }
         if [ -e "$STORAGE/$rid" ]; then
           echo "# already back in storage, leaving that copy alone: $rid" >&2
         else
           mv -- "$quar/$rid" "$STORAGE/$rid" \
-            || { echo "# restore failed: $rid" >&2; continue; }
+            || { echo "# restore failed: $rid" >&2; verb_rc=1; continue; }
         fi
         # Moving the directory back is half the undo, since a blocked repo neither replicates
         # nor comes back. rad seed only rewrites an existing policy row's scope, so on a
@@ -1850,14 +1853,16 @@ if [ "$CMD" = quarantine ]; then
         # holds, dropping the block, so it runs first. rad unblock is missing from older
         # heartwood and adds nothing, since rad seed writes the seeding row anyway.
         "$RAD" unseed "rad:$rid" >/dev/null 2>&1 \
-          || echo "#   WARN 'rad unseed rad:$rid' failed; it is still blocked" >&2
+          || { echo "#   WARN 'rad unseed rad:$rid' failed; it is still blocked" >&2
+               verb_rc=1; }
         "$RAD" seed "rad:$rid" >/dev/null 2>&1 \
-          || echo "#   WARN back on disk but 'rad seed rad:$rid' failed; run it yourself" >&2
+          || { echo "#   WARN back on disk but 'rad seed rad:$rid' failed; run it yourself" >&2
+               verb_rc=1; }
         # The comment only explains, so a log it cannot read leaves it out.
         was=$(pruned_as "$rid") || was=""
         keep_add "$rid" "# restored $(date -u +%Y-%m-%d)${was:+, was $was}" \
           || { echo "#   WARN could not write $KEEP_FILE; the next run may prune $rid" >&2
-               continue; }
+               verb_rc=1; continue; }
         echo "# restored $rid; added to $KEEP_FILE, so no rule prunes it again and the" \
              "malware rule (H) clears all its delegates"
         # The keep line clears each delegate rule H named, and the operator should see which. A
@@ -1886,7 +1891,7 @@ if [ "$CMD" = quarantine ]; then
         for d in "$quar"/z*; do
           [ -e "$d" ] || continue
           if quar_kept "$d" "$kept"; then nkept=$((nkept+1)); continue; fi
-          rm -rf -- "$d" && ndel=$((ndel+1))
+          if rm -rf -- "$d"; then ndel=$((ndel+1)); else verb_rc=1; fi
         done
         [ "$nkept" = 0 ] \
           || echo "# left $nkept repo(s) that $KEEP_FILE lists; the next --apply run puts" \
@@ -1897,9 +1902,9 @@ if [ "$CMD" = quarantine ]; then
           || { echo "usage: $SELF_CMD quarantine delete <rid>... | --all" >&2; exit 2; }
         for rid in "${QARGS[@]}"; do
           rid=${rid#rad:}
-          is_rid "$rid" || { echo "# not a repo id: $rid" >&2; continue; }
-          [ -d "$quar/$rid" ] || { echo "# not in quarantine: $rid" >&2; continue; }
-          rm -rf -- "${quar:?}/$rid" && ndel=$((ndel+1))
+          is_rid "$rid" || { echo "# not a repo id: $rid" >&2; verb_rc=1; continue; }
+          [ -d "$quar/$rid" ] || { echo "# not in quarantine: $rid" >&2; verb_rc=1; continue; }
+          if rm -rf -- "${quar:?}/$rid"; then ndel=$((ndel+1)); else verb_rc=1; fi
         done
       fi
       echo "# deleted $ndel repo(s) for good."
@@ -1908,7 +1913,7 @@ if [ "$CMD" = quarantine ]; then
       # The same window a prune run applies, on demand.
       npurge=0
       while IFS= read -r d; do
-        rm -rf -- "$d" && npurge=$((npurge+1))
+        if rm -rf -- "$d"; then npurge=$((npurge+1)); else verb_rc=1; fi
       done < <(quar_expired)
       echo "# purged $npurge repo(s) past the ${QUARANTINE_DAYS}d window."
       ;;
@@ -1956,7 +1961,7 @@ if [ "$CMD" = quarantine ]; then
       usage >&2
       exit 2 ;;
   esac
-  exit 0
+  exit "$verb_rc"
 fi
 
 # A word list rule H cannot match stops the run. An upper-case letter or hyphen never

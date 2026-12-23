@@ -11,6 +11,9 @@
 # A section runs from one fixture rebuild to the next and must set up everything it reads,
 # because it is also run on its own.
 #
+# To run several -n at the same time, run one alone first. It builds the fixture they all copy,
+# and two that build it at once delete it under each other.
+#
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT="$HERE/../rad-prune"
@@ -302,7 +305,8 @@ build_fixture(){
       _build_fixture
       TEMPLATE=$(mktemp -d) && [ -d "$TEMPLATE" ] \
         || { echo "ABORT: cannot make a temp dir (TMPDIR=${TMPDIR:-unset})" >&2; exit 3; }
-      cp -a --reflink=auto "$ROOT/." "$TEMPLATE/"
+      cp -a --reflink=auto "$ROOT/." "$TEMPLATE/" \
+        || { echo "ABORT: could not copy the fixture to $TEMPLATE" >&2; exit 3; }
       trap 'rm -rf "$ROOT" "$TEMPLATE" 2>/dev/null' EXIT
     else
       TEMPLATE=$(cached_template) || exit 3         # kept between runs, so never deleted here
@@ -316,7 +320,8 @@ build_fixture(){
     [ -e "$ROOT" ] && { echo "ABORT: could not clear the fixture at $ROOT"; exit 3; }
   fi
   mkdir -p "$ROOT"
-  cp -a --reflink=auto "$TEMPLATE/." "$ROOT/"
+  cp -a --reflink=auto "$TEMPLATE/." "$ROOT/" \
+    || { echo "ABORT: could not copy the fixture from $TEMPLATE" >&2; exit 3; }
   # Tests run inside the fixture, so a helper whose mktemp failed and left `git -C ""` acts
   # here and never on the checkout the suite was started from
   cd "$ROOT" || { echo "ABORT: cannot enter the fixture at $ROOT" >&2; exit 3; }
@@ -340,7 +345,8 @@ cached_template(){
   # new template, never half. The old one is renamed away first: `rm -rf` in place leaves
   # a window where a copy gets no storage, which fails as unrelated tests.
   staging=$(mktemp -d -p "$(dirname "$dir")")
-  cp -a --reflink=auto "$ROOT/." "$staging/"
+  cp -a --reflink=auto "$ROOT/." "$staging/" \
+    || { echo "ABORT: could not copy the fixture to $staging" >&2; rm -rf "$staging"; return 1; }
   old="$dir.old.$$"
   mv -T "$dir" "$old" 2>/dev/null || old=""
   if mv -T "$staging" "$dir" 2>/dev/null; then
