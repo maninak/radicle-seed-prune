@@ -300,8 +300,12 @@ rad seed  <rid>
 `rad seed` on its own leaves a blocked repo blocked, even though it prints a success line. `rad unseed` drops the block.
 
 ```sh
-# every repo in a given run's plan, from that run's audit log
-awk -F'\t' '!/^#/ && $1 !~ /^blocked-/ {print "rad:"$1}' \
+# every repo a given run pruned, from that run's audit log, except denied repos and those that
+# were already blocked before that run. If the awk part prints nothing, there is none, or the run
+# could not list the node's blocks and so counted every repo as already blocked.
+awk -F'\t' '/^# (was-blocked|not-pruned): / {split($0, w, " "); skip[w[3]] = 1}
+  !/^#/ && $1 !~ /^blocked-/ && $5 !~ /^denied/ {rid["rad:"$1] = 1}
+  END {for (r in rid) if (!(r in skip)) print r}' \
   ~/.radicle/prune-audit/prune-20260628T183150Z.log |
   while read -r rid; do rad unseed "$rid" && rad seed "$rid"; done
 ```

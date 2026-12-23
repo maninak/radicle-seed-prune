@@ -19,6 +19,7 @@ All notable changes to this project are documented here. The format is based on 
 - **`quarantine purge`, `quarantine delete --all` and `--apply` delete nothing and exit 5 when storage shows no repo but the quarantine holds some**, as when the disk is not mounted, because storage may hold some of those too. `quarantine restore` puts nothing back then either, unless the last run left storage empty. `quarantine delete <rid>` still works.
 - **A block left by a run that was killed is lifted once the repo is kept, pinned, private or your own, or its verdict is withdrawn.** It used to be taken for somebody else's, so the repo stayed blocked for good, even once kept. A block you made yourself stays, even if a run is killed while it prunes that repo.
 - **`quarantine restore`, `delete` and `purge` exit 1 when they could not do all they were asked.** They used to exit 0. Running `restore` again now finishes one that failed after the repo was back in storage. For a repo both in storage and in the quarantine, `restore` changes nothing and says to keep both, because a restore cut short by 0.10.1 or older can leave half a repo in storage.
+- **The README's command that brings back a whole run's repos leaves out denied repos and those blocked before that run.** It used to unblock and seed them too.
 
 ## [0.10.1] - 2026-12-19
 
