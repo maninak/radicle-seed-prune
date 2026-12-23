@@ -1830,6 +1830,14 @@ quar_purgeable() {
     if [ "$when" = "$1" ] && quar_may_delete "$d" "$kept"; then printf '%s\n' "$d"; fi
   done
 }
+# Whether the disk is still at the critical threshold, read right before a purge acts on it,
+# since the scan can take hours. A df that fails says no. A cap is not read again.
+still_critical() {
+  [ -z "$cap_from" ] || return 0
+  df -Pk "$STORAGE" 2>/dev/null \
+    | awk -v c="$crit_free" 'NR == 2 && $4 ~ /^-?[0-9]+$/ && $4 * 1024 <= c { y = 1 }
+                             END { exit !y }'
+}
 # Deletes what is past its window. An --apply run calls it once nothing can stop the run, so
 # a run that stops leaves the quarantine as it found it.
 quar_purge_expired() {
@@ -1848,7 +1856,7 @@ quar_purge_expired() {
 quar_purge_all_if_critical() {
   [ "$QUARANTINE" = 1 ] && [ "$DISK_AWARE" = 1 ] \
     && awk -v a="$free_eff" -v c="$crit_free" 'BEGIN{exit !(a <= c)}' \
-    && [ -d "$quar" ] && quar_gives_room || return 0
+    && [ -d "$quar" ] && quar_gives_room && still_critical || return 0
   local d purged=0 stay=0 failed=0 kept
   if ! kept=$(keep_ids); then
     echo "# WARN cannot read $KEEP_FILE, so the quarantine is not emptied." >&2
@@ -2265,7 +2273,8 @@ btrfs_quota_warn() {
 
 # disk pressure p in [0,1] on the space storage may grow into
 read -r disk_total disk_avail < <(df -Pk "$STORAGE" \
-  | awk 'NR==2{printf "%.0f %.0f\n", $2*1024, $4*1024}') || true
+  | awk 'NR==2 && $2 ~ /^[0-9]+$/ && $4 ~ /^-?[0-9]+$/ {
+           printf "%.0f %.0f\n", $2*1024, $4*1024}') || true
 : "${disk_total:=0}"; : "${disk_avail:=0}"
 # A disk of no size, from a df that failed or printed no number, reads as full, and full
 # pressure empties the quarantine.

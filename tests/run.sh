@@ -3057,10 +3057,17 @@ relieved=$(env PATH="$fakedf:$PATH" $small "$SCRIPT" 2>&1)
   && grep -q '^# disk   .*GB due out of quarantine' <<<"$relieved"; } \
   && ok "pressure counts the quarantine a run is about to purge as free" \
   || no "a copy due out of the quarantine left the disk under pressure"
-printf '#!/bin/sh\nexit 1\n' > "$fakedf/df"
-out=$(env PATH="$fakedf:$PATH" DISK_AWARE=1 "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null 2>&1)
-rc=$?
-{ [ "$rc" = 5 ] && [ -d "$Q/zdueq1" ] && grep -q 'cannot read the size of the disk' <<<"$out"; } \
+# No free space printed is not a full disk either.
+bad=""
+for line in 'exit 1' 'echo "fake 10240 9240 - 90% /"'; do
+  printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' "$line" \
+    > "$fakedf/df"
+  out=$(env PATH="$fakedf:$PATH" DISK_AWARE=1 "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null 2>&1)
+  rc=$?
+  { [ "$rc" = 5 ] && [ -d "$Q/zdueq1" ] && grep -q 'cannot read the size of the disk' <<<"$out"; } \
+    || bad="$bad [$line] rc=$rc"
+done
+[ -z "$bad" ] \
   && ok "a disk whose size cannot be read stops the run, quarantine untouched" \
   || no "an unreadable disk size read as full pressure (rc=$rc)"
 
