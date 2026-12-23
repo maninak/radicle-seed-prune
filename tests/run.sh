@@ -2506,6 +2506,15 @@ grep -q 'zjunk1' <<<"$(DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 run)" \
   && no "a restored repo was planned for pruning all over again" \
   || ok "a repo on the keep list is left out of the next plan"
 
+# The repo is back in storage but still blocked, and only a second restore lifts that.
+RSP_UNSEED_FAIL=1 "$SCRIPT" quarantine restore zbar8 >/dev/null 2>&1; rc=$?
+"$SCRIPT" quarantine restore zbar8 >/dev/null 2>&1; rc2=$?
+{ [ "$rc" = 1 ] && [ "$rc2" = 0 ] \
+    && [ "$(tail -2 "$RSP_HOME/.stub_policy" | xargs)" \
+         = 'unseed rad:zbar8 seed rad:zbar8' ]; } \
+  && ok "a restore that could not lift the block finishes when run again" \
+  || no "a second restore did not lift the block the first one left (rc=$rc, again rc=$rc2)"
+
 # quarantine delete frees one repo's disk before its window runs out.
 build_fixture; assert_isolated
 Q="$RSP_HOME/prune-audit/quarantine"
@@ -2704,6 +2713,57 @@ done
 [ -z "$bad" ] \
   && ok "a quarantined copy stays, and is named, while storage holds the repo too" \
   || no "a quarantined copy that may be the only whole one was deleted or not named:$bad"
+
+# A run stopped between the block and the move leaves the repo in storage under a block no
+# "# prune-failed:" line names. Read as somebody else's, no later run would ever lift it. A
+# TERM reaches the whole run, as from systemd.
+for sig in KILL TERM; do
+  build_fixture; assert_isolated
+  mkdir "$ROOT/killshim"
+  whom='$PPID'; [ "$sig" = KILL ] || whom='-- -$(ps -o pgid= $$ | tr -d " ")'
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "case \"\$*\" in *storage/zjunk1*quarantine*) kill -$sig $whom; sleep 1; exit 1 ;; esac" \
+    "exec $(command -v mv) \"\$@\"" > "$ROOT/killshim/mv"; chmod +x "$ROOT/killshim/mv"
+  # The braces catch bash's own "Killed" line.
+  { PATH="$ROOT/killshim:$PATH" RULES=A setsid -w "$SCRIPT" --apply </dev/null; } >/dev/null 2>&1
+  grep -qx 'block rad:zjunk1' "$RSP_HOME/.stub_policy" && [ -d "$STORAGE/zjunk1" ]; left=$?
+  printf 'zjunk1\n' > "$AUDIT_DIR/keep.txt"
+  RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+  { [ "$left" = 0 ] && [ -d "$STORAGE/zjunk1" ] \
+      && [ "$(grep ' rad:zjunk1$' "$RSP_HOME/.stub_policy" | tail -1)" = 'unseed rad:zjunk1' ]; } \
+    && ok "a block left by a run stopped with SIG$sig is lifted once the repo is kept" \
+    || no "a block left by a run stopped with SIG$sig was not lifted (left=$left)"
+done
+
+# The same for a run stopped right after it moved a kept repo back, before it lifted the block.
+build_fixture; assert_isolated
+RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+printf 'zjunk1\n' > "$AUDIT_DIR/keep.txt"; mkdir "$ROOT/killshim"
+printf '%s\n' '#!/usr/bin/env bash' "$(command -v mv) \"\$@\"; rc=\$?" \
+  'case "$*" in *quarantine/zjunk1*storage/zjunk1*) kill -KILL $PPID; sleep 1 ;; esac' \
+  'exit $rc' > "$ROOT/killshim/mv"; chmod +x "$ROOT/killshim/mv"
+{ PATH="$ROOT/killshim:$PATH" RULES=A setsid -w "$SCRIPT" --apply </dev/null; } >/dev/null 2>&1
+[ -d "$STORAGE/zjunk1" ] \
+  && [ "$(grep ' rad:zjunk1$' "$RSP_HOME/.stub_policy" | tail -1)" = 'block rad:zjunk1' ]; left=$?
+RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+{ [ "$left" = 0 ] && [ "$(grep ' rad:zjunk1$' "$RSP_HOME/.stub_policy" | tail -1)" = 'unseed rad:zjunk1' ]; } \
+  && ok "a kept repo moved back by a run killed there has its block lifted by the next" \
+  || no "a kept repo moved back by a run killed there stayed blocked (left=$left)"
+
+# A run killed with a repo in hand, just after the move. An operator who restores that repo and
+# later blocks it must keep that block.
+build_fixture; assert_isolated
+RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+log=$(ls "$AUDIT_DIR"/prune-*.log)
+last=$(sed -n 's/^# delegates: rad:\([^ ]*\) .*/\1/p' "$log" | tail -1)
+sed -i "/^# exit/d; /^# pruned: rad:$last\$/d" "$log"
+"$SCRIPT" quarantine restore "$last" >/dev/null 2>&1
+"$ROOT/bin/rad" block "rad:$last" >/dev/null
+RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+{ [ -n "$last" ] && [ -d "$STORAGE/$last" ] \
+    && [ "$(grep " rad:$last\$" "$RSP_HOME/.stub_policy" | tail -1)" = "block rad:$last" ]; } \
+  && ok "the operator's own block on a restored repo stays after a run killed with it in hand" \
+  || no "a run lifted the operator's own block on $last"
 
 # --- the run cache --- Rules F and G read every repo's contents and reuse their per-repo
 # output between runs. The danger is a verdict resting on evidence that is no longer true.
@@ -4337,9 +4397,11 @@ lifted=$(grep -E 'zundo|z3przu' "$RSP_HOME/.stub_unseed" | sort | tr '\n' ' ')
   && ok "--apply lifts the blocks the dry run named, seeds none, and logs each lift" \
   || no "--apply lifted the wrong blocks, seeded one, or left no log line: $lifted"
 { grep -q '^# was-blocked: rad:zjunk1$' "$AUDIT_DIR"/prune-20[1-9]*.log \
-  && ! grep -q '^# was-blocked: rad:zbig2$' "$AUDIT_DIR"/prune-20[1-9]*.log; } \
-  && ok "a prune records a block that stood before it, and only that one" \
-  || no "a prune did not record the block that stood before it, or recorded one that did not"
+  && ! grep -q '^# was-blocked: rad:zbig2$' "$AUDIT_DIR"/prune-20[1-9]*.log \
+  && ! grep -qx 'rad:zjunk1' "$RSP_HOME/.stub_unseed" \
+  && grep -qx 'rad:zbig2' "$RSP_HOME/.stub_unseed"; } \
+  && ok "a prune records a block that stood before it, never lifts it, and only that one" \
+  || no "a prune lifted or did not record the block that stood before it, or named another"
 undo_block zundotiny
 : > "$RSP_HOME/.stub_unseed"
 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1

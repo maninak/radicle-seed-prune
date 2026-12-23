@@ -1705,7 +1705,8 @@ pruned_as() {
   local f logs=()
   for f in "$AUDIT_DIR"/prune-*.log; do [ -r "$f" ] && logs+=("$f"); done
   [ ${#logs[@]} -gt 0 ] || return 0
-  awk -F'\t' -v r="$1" '!/^#/ && $1 == r && $5 != "" { last = $5 " " $6 }
+  awk -F'\t' -v r="$1" '$0 == "# not-pruned: rad:" r { last = "" }
+                       !/^#/ && $1 == r && $5 != "" { last = $5 " " $6 }
                        END { if (last != "") print last }' "${logs[@]}" \
     | LC_ALL=C tr '\001-\011\013-\037\177' ' '   # no control byte reaches keep.txt
 }
@@ -2001,17 +2002,26 @@ if [ "$CMD" = quarantine ]; then
         # blocked repo it succeeds and changes nothing. rad unseed deletes the row whatever it
         # holds, dropping the block, so it runs first. rad unblock is missing from older
         # heartwood and adds nothing, since rad seed writes the seeding row anyway.
+        policy_ok=1
         "$RAD" unseed "rad:$rid" >/dev/null 2>&1 \
           || { echo "#   WARN 'rad unseed rad:$rid' failed; it is still blocked" >&2
-               verb_rc=1; }
+               verb_rc=1; policy_ok=0; }
         "$RAD" seed "rad:$rid" >/dev/null 2>&1 \
           || { echo "#   WARN back on disk but 'rad seed rad:$rid' failed; run it yourself" >&2
-               verb_rc=1; }
+               verb_rc=1; policy_ok=0; }
         # The comment only explains, so a log it cannot read leaves it out.
         was=$(pruned_as "$rid") || was=""
         keep_add "$rid" "# restored $(date -u +%Y-%m-%d)${was:+, was $was}" \
           || { echo "#   WARN could not write $KEEP_FILE; the next run may prune $rid" >&2
                verb_rc=1; continue; }
+        # Ends the prune in the log, or a later run could take a block the operator makes from
+        # now on for rad-prune's own and lift it. Not after a failure, which restore run again
+        # finishes only for a repo the log still calls pruned.
+        log=$(grep -lwF -- "$rid" "$AUDIT_DIR"/prune-*.log 2>/dev/null | tail -1) || true
+        if [ "$policy_ok" = 1 ] && [ -n "$log" ]; then
+          { printf '# not-pruned: rad:%s\n' "$rid" >> "$log"; } 2>/dev/null \
+            || echo "#   WARN could not record in $log: not-pruned $rid" >&2
+        fi
         echo "# restored $rid; added to $KEEP_FILE, so no rule prunes it again and the" \
              "malware rule (H) clears all its delegates"
         # The keep line clears each delegate rule H named, and the operator should see which. A
@@ -2851,7 +2861,8 @@ open_audit() {
       "What one rad prune run removed from storage or blocked, one repo per row, and the" \
       "blocks it lifted, on # unblocked: lines, or put back, on # reblocked: lines." \
       "A repo in the quarantine can be put back: rad prune quarantine restore <rid>"
-    printf '# %s  version=%s  pressure=%s%%  rules=%s\n' \
+    # outcomes=1: this log says what became of each repo it took in hand (record_outcome).
+    printf '# %s  version=%s  pressure=%s%%  outcomes=1  rules=%s\n' \
            "$run_ts" "$VERSION" "$press_pct" "$rules_live"; } > "$audit"
   header_line log "$audit"
 }
@@ -2905,6 +2916,7 @@ undo_fold() {
     }
     /^# delegates: rad:z/ { split($0, w, " "); dl[substr(w[3], 5)] = w[4]; next }
     /^# was-blocked: rad:z/ { split($0, w, " "); notours[substr(w[3], 5)] = 1; next }
+    /^# not-pruned: rad:z/ { split($0, w, " "); delete reason[substr(w[3], 5)]; next }
     /^# unblocked: rad:z/ {
       split($0, w, " "); rid = substr(w[3], 5); lifted[rid] = 1; repruned[rid] = 0; next
     }
@@ -3448,6 +3460,12 @@ undo_apply() {
   open_audit
   while IFS=$'\t' read -r rid state why reason size at ver copy; do
     [ "$state" = unblock ] || continue
+    # Logged before the move, because a run killed between the move and the unseed leaves the
+    # repo in storage under rad-prune's own block. The "# unblocked:" line below ends it, and
+    # warns if the log cannot be written.
+    if [ "$copy" = quarantined ] && [ ! -e "$STORAGE/$rid" ] && storage_seen; then
+      printf '# prune-failed: rad:%s\n' "$rid" 2>/dev/null >> "$audit" || true
+    fi
     # Not into storage that shows no repo, or a disk unmounted during the scan looks mounted.
     if [ "$copy" = quarantined ] \
        && { [ -e "$STORAGE/$rid" ] || ! storage_seen \
@@ -5908,14 +5926,25 @@ if [ "$CMD" = check-mine ]; then
   exit 0
 fi
 
-# Repos the newest run that planned them blocked but could not remove ("# prune-failed:"),
-# so still in storage under rad-prune's own block.
+# Repos the newest run that planned them blocked but did not remove, so still in storage under
+# rad-prune's own block: one the run could not remove ("# prune-failed:"), or the one it had in
+# hand when it was killed, whose "# delegates:" line no outcome follows. Logs whose stamp has
+# no outcomes=1 never recorded a prune that worked, so they name no repo in hand.
 prune_failed_before() {
   local f logs=()
   for f in "$AUDIT_DIR"/prune-*.log; do [ -r "$f" ] && logs+=("$f"); done
   [ ${#logs[@]} -gt 0 ] || return 0
   awk -F'\t' '
-    /^# prune-failed: rad:z/ { split($0, w, " "); failed[substr(w[3], 5)] = 1; next }
+    FNR == 1 { outcomes = 0; split("", wasblocked) }
+    /^# [0-9][0-9][0-9][0-9]-.* outcomes=1 / { outcomes = 1; next }
+    /^# (was-blocked|delegates|pruned|not-pruned|prune-failed|unblocked): rad:z/ {
+      split($0, w, " "); rid = substr(w[3], 5)
+      if (w[2] == "was-blocked:")       wasblocked[rid] = 1
+      else if (w[2] == "prune-failed:") failed[rid] = 1
+      else if (w[2] == "delegates:")    failed[rid] = outcomes && !(rid in wasblocked)
+      else                              failed[rid] = 0
+      next
+    }
     /^#/ { next }
     $1 ~ /^z[1-9A-HJ-NP-Za-km-z]+$/ && $5 != "" { failed[$1] = 0 }
     END { for (r in failed) if (failed[r]) print r }' "${logs[@]}"
@@ -6916,18 +6945,25 @@ if [ "$QUARANTINE" = 1 ]; then
 else
   echo "# unseed + block + delete $nplan repos..."
 fi
-# Marks a repo left in storage under rad-prune's own block. Without it, the next run reads
-# the block as somebody else's and no undo lifts it.
-mark_prune_failed() {
-  { printf '# prune-failed: rad:%s\n' "$1" >> "$audit"; } 2>/dev/null \
-    || progress_warn "#   WARN could not record in $audit that $1 was not removed, so a" \
-                     "later run will read its block as somebody else's"
+# Records what became of repo $2, taken from the plan: "pruned" once it has left storage,
+# "prune-failed" if it stays under rad-prune's own block, "not-pruned" if it stays without one.
+record_outcome() {
+  { printf '# %s: rad:%s\n' "$1" "$2" >> "$audit"; } 2>/dev/null \
+    || progress_warn "#   WARN could not record in $audit: $1 $2"
 }
 # A repo that left storage may have left something hidden behind, which clear_hidden reported.
 warn_leftover() {
   local line
   while IFS= read -r line; do progress_warn "$line"; done \
     < <(grep '^# WARN' "$tmp/prune-err" 2>/dev/null)
+}
+# For a repo this run did not block. An earlier failed prune may have, and that block stands.
+record_left_alone() {
+  if grep -qxF -- "$1" "$tmp/prune-failed-before"; then
+    record_outcome prune-failed "$1"
+  else
+    record_outcome not-pruned "$1"
+  fi
 }
 deleted=0
 undated=0
@@ -6953,11 +6989,13 @@ while IFS=$'\t' read -r rid _; do
   { printf '# delegates: rad:%s %s\n' "$rid" "$delegates_line" >> "$audit"; } 2>/dev/null \
     || { progress_warn "#   WARN not pruned, could not record its delegates in $audit: $rid"
          continue; }
-  "$RAD" unseed "rad:$rid" >/dev/null 2>&1 || true     # clear any policy FIRST
+  # Any other policy goes first. A block that stands stays, since a run cut short right after
+  # the unseed would have lifted the operator's own.
+  grep -qxF -- "$rid" "$tmp/blocked-before" \
+    || "$RAD" unseed "rad:$rid" >/dev/null 2>&1 || true
   "$RAD" block  "rad:$rid" >/dev/null 2>&1 \
     || { progress_warn "#   WARN block failed, skipping delete: $rid"
-         # This run made no block, but one an earlier failed prune left may still stand.
-         grep -qxF "$rid" "$tmp/prune-failed-before" && mark_prune_failed "$rid"
+         record_left_alone "$rid"
          continue; }
   d="$STORAGE/$rid"
   case "$d" in
@@ -6966,6 +7004,7 @@ while IFS=$'\t' read -r rid _; do
         # Fails if a copy got into the quarantine since the scan, and leaves both.
         if move_repo "$d" "$quar/$rid" "@$now" 2>"$tmp/prune-err" && [ ! -e "$d" ]; then
           deleted=$((deleted+1))
+          record_outcome pruned "$rid"
           warn_leftover
           printf '%s\n' "$rid" >> "$tmp/pruned" || ticks_ok=0
           # The purge measures the window by directory mtime and mv keeps the old one, so
@@ -6982,18 +7021,19 @@ while IFS=$'\t' read -r rid _; do
           # The tool's message names the path; the rid is the fallback for a silent failure.
           err=$(head -1 "$tmp/prune-err" 2>/dev/null) || true
           progress_warn "#   WARN quarantine failed: ${err:-$rid}"
-          mark_prune_failed "$rid"
+          record_outcome prune-failed "$rid"
         fi
       else
         drop_repo "$d" 2>"$tmp/prune-err" || true
         if [ ! -e "$d" ]; then
           deleted=$((deleted+1))
+          record_outcome pruned "$rid"
           warn_leftover
           printf '%s\n' "$rid" >> "$tmp/pruned" || ticks_ok=0
         else
           err=$(head -1 "$tmp/prune-err" 2>/dev/null) || true
           progress_warn "#   WARN delete failed: ${err:-$rid}"
-          mark_prune_failed "$rid"
+          record_outcome prune-failed "$rid"
         fi
       fi ;;
     *) progress_warn "#   SKIP unsafe path: $d" ;;
