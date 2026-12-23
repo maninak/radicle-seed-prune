@@ -2820,6 +2820,13 @@ grep -q '^zbig2' "$AUDIT_DIR"/prune-*.log || rc=unplanned
   && ok "a repo kept, pushed to or not checked after the scan stays, and the rest goes" \
   || no "a repo kept, pushed to or not checked after the scan was pruned or blocked (rc=$rc)"
 
+# Storage moved to a bigger disk and linked back is the same storage.
+build_fixture; assert_isolated
+mv "$STORAGE" "$ROOT/bigdisk"; ln -s "$ROOT/bigdisk" "$STORAGE"
+has "$(RULES=A run)" "zjunk1" \
+  && ok "a storage dir that is a symlink is scanned" \
+  || no "a storage dir that is a symlink read as empty"
+
 # A disk that did not mount leaves an empty directory. That is no seed with nothing to prune,
 # and the quarantine may hold the last copies.
 build_fixture; assert_isolated

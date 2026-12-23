@@ -808,6 +808,9 @@ FIRST_SEEN=$(_abs "${FIRST_SEEN:-$AUDIT_DIR/first-seen.tsv}")
 quar=$(_abs "$quar");             KEEP_FILE=$(_abs "$KEEP_FILE")
 DENY_FILE=$(_abs "$DENY_FILE");   DENY_FILES=$(_abs "$DENY_FILES")
 CACHE_DIR=$(_abs "$CACHE_DIR")
+# `find` does not enter a symlink it is given, so a storage linked to a bigger disk would scan
+# as no repos at all.
+if [ -L "$STORAGE" ]; then STORAGE=$(readlink -f -- "$STORAGE" || printf '%s' "$STORAGE"); fi
 SELF=$(_abs "$0")   # the run cache hashes this file, and cd would break a relative $0
 # The command the output tells the operator to run next. `rad prune` or a bare name only when
 # it would run this very file, since another copy on PATH may be another version; else the full
