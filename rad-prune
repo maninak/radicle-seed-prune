@@ -3856,13 +3856,14 @@ repos_to_read() {                 # $1 = file listing rids the cache already ans
   printf 'profiles=%q\n' "$tmp/profiles"
   printf 'sigrefs_dir=%q\n' "$tmp/sigrefs.d"; cat <<'LIFE'
 # The ref listing goes to a file, since one real repo has 152k refs. It is read for the dates
-# and signed refs, and again for the run cache fingerprint.
+# and signed refs, and again for the run cache fingerprint. One cut short, as by a full disk,
+# lacks the newest dates, so it is emptied and the repo's age is unknown.
 t=$(mktemp) || exit 1
 trap 'rm -f "$t"' EXIT
 re_private='"visibility":\{("allow":\[[^]]*\],)?"type":"private"\}\}$'
 for d; do
   GIT_DIR="$d" git for-each-ref --sort=creatordate \
-    --format='%(creatordate:unix) %(objectname) %(refname)' 2>/dev/null > "$t" || true
+    --format='%(creatordate:unix) %(objectname) %(refname)' 2>/dev/null > "$t" || : > "$t"
   # Only a numeric creatordate counts. refs/rad/sigrefs points at a blob with no creatordate,
   # so awk reads its OBJECT ID as field 1, and that id reaching an arithmetic test would leave
   # every age rule unable to judge the repo. --sort keeps the dated refs in order, so the first
@@ -3906,7 +3907,7 @@ for d; do
   if [[ " $signed " == *" $our_nid "* ]]; then vis=ours
   elif [[ $iddoc =~ $re_private ]]; then vis=private
   elif [[ $iddoc == *private* || $iddoc == *\\* ]] \
-       && jq -e '.visibility.type == "private"' <<<"$iddoc" >/dev/null 2>&1; then vis=private
+       && printf '%s\n' "$iddoc" | jq -e '.visibility.type == "private"' >/dev/null 2>&1; then vis=private
   fi
   # A profile has the payload key dev.radicle.actor. The text alone may sit in a description, so
   # jq looks for the key and exits 1 when it is absent. When jq fails otherwise, or the document
@@ -4218,7 +4219,8 @@ for d; do
   # a variable. First, so a repo over the cap costs only this call.
   allrefs=$(GIT_DIR="$d" git for-each-ref --count=$(( max_refs + 1 )) \
               --format='%(refname)' 2>/dev/null) || { echo "$rid" >&4; continue; }
-  mapfile -t refs <<<"$allrefs"
+  # A here-string can need room in /tmp. One that fails leaves the last repo's values standing.
+  mapfile -t refs <<<"$allrefs" || { echo "$rid" >&4; continue; }
   [ "${#refs[@]}" -le "$max_refs" ] || { echo "$rid" >&4; continue; }
   # A dump hides as well in an issue attachment as in a commit, so the repo's OWN COBs count.
   # Own is decided by refs/rad/id, which the node writes only after verifying its signatures,
@@ -4253,14 +4255,14 @@ for d; do
     printf '%s\t0\t0\t0\t-\t-\t-\t0\t0\n' "$rid"; continue
   fi
   sums=$(measure $ours)
-  read -r tag media text unk av <<<"${sums##*$'\n'}"
+  read -r tag media text unk av <<<"${sums##*$'\n'}" || tag=""
   # COBs only while the branches leave room for a verdict. Past text_ceil they cannot change
   # it, and checking op signatures is most of the cost of a repo with thousands of ops.
   if [ "$tag" = "=" ] && [ "$text" -lt "$text_ceil" ] && [ "${#cobs[@]}" -gt 0 ]; then
     ops=$(delegate_ops "$d" "$work" "${cobs[@]}")
     case $'\n'$ops$'\n' in (*$'\n'torn$'\n'*) echo "$rid" >&4; continue ;; esac
     sums=$(measure $ours $ops)
-    read -r tag media text unk av <<<"${sums##*$'\n'}"
+    read -r tag media text unk av <<<"${sums##*$'\n'}" || tag=""
   fi
   # measure prints "=" last, so anything else means it died part-way. A fragment is no
   # evidence, so report the repo and keep it out of the batch corpus and its own verdict.
@@ -4305,7 +4307,7 @@ for d; do
       else
         text=$((text+size))
       fi
-    done < <(awk '$1=="?" || $1=="z"' <<<"$sums" | sort -k3,3nr)
+    done < <(printf '%s\n' "$sums" | awk '$1=="?" || $1=="z"' | sort -k3,3nr)
     # Files past the cap may be media or text. Counting them as text could hide a dump behind
     # its smallest files, so that is done only where it cannot change the verdict: text stays
     # under MEDIA_TEXT_MAX_BYTES with them in, the text read already clears the widest budget,
@@ -4343,7 +4345,7 @@ for d; do
     printf '%s\n' "$held" | cut -f1,3 > "$work/media-oids"
     # A line is "<mode> <type> <oid>", a tab, and the path; "!" is a tree that did not list.
     read -r src build others readmes tipmedia < <(
-      for t in $(sort -u <<<"$trees"); do
+      for t in $(printf '%s\n' "$trees" | sort -u); do
         GIT_DIR="$d" git ls-tree -r -z "$t" 2>/dev/null || printf '!\0'
       done | tr '\0' '\n' \
         | awk -F'\t' -v src="$source_exts" -v bld="$build_names" -v cap="$tip_bytes" '
@@ -6670,7 +6672,9 @@ if [ "$BLOCK_PEERS" = 1 ] && [ $((nparasite + hpending)) -gt 0 ]; then
       while IFS=$'\t' read -r _ rid _ _ _; do
         d="$STORAGE/$rid"
         [ -d "$d" ] || continue
-        grep -qxF "$rid" "$tmp/excluded" && { echo "#   kept $rid: excluded"; continue; }
+        # 1 is grep finding nothing. Any other failure leaves the repo alone too.
+        grep -qxF "$rid" "$tmp/excluded" || [ $? != 1 ] \
+          && { echo "#   kept $rid: excluded"; continue; }
         GIT_DIR="$d" git for-each-ref --format='delete %(refname)' \
             "refs/namespaces/$nid/" 2>/dev/null \
           | GIT_DIR="$d" git update-ref --stdin 2>/dev/null \

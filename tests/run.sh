@@ -1745,6 +1745,19 @@ out=$(RSP_NO_ROUTING=1 DISK_AWARE=0 "$SCRIPT" 2>&1); rc=$?
   && ok "empty routing table aborts (exit 5, no plan)" \
   || no "empty routing aborts (got exit $rc)"
 
+# --- a ref listing cut short, as by a full /tmp, is no evidence --- It is sorted oldest first,
+# so what is lost is the newest activity and the repo would read as long abandoned.
+build_fixture; assert_isolated
+mkdir "$ROOT/cutrefs"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'case "$GIT_DIR $*" in *zfresh4\ for-each-ref\ --sort*)' \
+  '  echo "1500000000 $(printf "%040d" 1) refs/heads/master"; exit 1 ;; esac' \
+  "exec $(command -v git) \"\$@\"" > "$ROOT/cutrefs/git"; chmod +x "$ROOT/cutrefs/git"
+plan=$(PATH="$ROOT/cutrefs:$PATH" DISK_AWARE=0 RULES=C run)
+{ has "$plan" ztwoyr3 && ! has "$plan" zfresh4; } \
+  && ok "an active repo whose refs did not list in full is not pruned as stale" \
+  || no "an active repo was planned from a ref listing cut short"
+
 # --- an unreadable repo is reported and excluded, never fatal --- du failing on one dir
 # makes xargs return 123, which `set -e` turns into a silent exit. The dir is inside the
 # repo, so its refs stay readable and only the scan-error exclusion keeps ztwoyr3 out.
