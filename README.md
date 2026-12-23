@@ -118,7 +118,7 @@ The plan goes to stdout and everything else, progress included, to stderr, so `>
 | `2`  | Bad argument, or a setting with a bad value (the run names it)                                                                                                                                                                      |
 | `3`  | The plan tripped a runaway cap; nothing was pruned. Read it, then re-run with `--force`                                                                                                                                             |
 | `4`  | A rule planned far more repos than usual, so the run skipped them and pruned the rest. Read the plan, then `--force` ([more](#safety-and-recovery)) |
-| `5`  | Refused to run: it could not read enough of the node, the disk, storage or `keep.txt` to trust what it would do, or another `--apply`, `--block-peers` or quarantine run holds the lock. The run says what, and nothing was touched |
+| `5`  | Refused to run: it could not read enough of the node, the disk, storage or `keep.txt` to trust what it would do, or another `--apply`, `--block-peers` or quarantine run holds the lock. The run says what. No repo was pruned, but leftovers of a stopped run may already be deleted |
 | `6`  | `check-mine` found a repo of yours that a seed running rad-prune would prune, or would list as possible malware                                                                                                                     |
 
 ## Checking your own repos
@@ -156,7 +156,7 @@ rad:z<rid>          # a repo: pruned and blocked, even before it arrives
 did:key:z6Mk<nid>   # an identity: blocked, and every repo it is a delegate of is pruned
 ```
 
-`--apply` prunes and blocks every repo and identity listed, regardless of age, size, seed count or an unfinished fetch. An identity's patches and comments in repos it is not a delegate of get none of those repos pruned. An identity that is a delegate of a pinned, private, kept or your own repo is not blocked. Denied repos do not count toward the runaway caps or the hold-back, but a run the caps stop neither prunes nor blocks any of them.
+`--apply` prunes and blocks every repo and identity listed, regardless of age, size, seed count or an unfinished fetch. A repo that is also in the quarantine is blocked but not pruned until you delete one copy. An identity's patches and comments in repos it is not a delegate of get none of those repos pruned. An identity that is a delegate of a pinned, private, kept or your own repo is not blocked. Denied repos do not count toward the runaway caps or the hold-back, but a run the caps stop neither prunes nor blocks any of them.
 
 Removing a line does not undo its blocks. Run `rad unseed <rid>` or `rad unfollow <nid>`.
 
@@ -262,9 +262,13 @@ The node keeps running during a prune. After a large first run, `sudo systemctl 
 
 ### Quarantine
 
-A pruned repo moves to `$AUDIT_DIR/quarantine/<rid>` instead of being deleted, and can be restored for `QUARANTINE_DAYS` (7) days. After that, the next `--apply` run that goes ahead (past the runaway caps and the prompt) deletes it for good, even if that run prunes nothing itself. At or under the critical free-space threshold, such a run empties the whole quarantine if that gives storage room. A quarantine on another disk, or outside a full quota on storage, keeps its copies. No `--apply` run, `quarantine purge` or `quarantine delete --all` deletes a repo listed in `keep.txt` from the quarantine, even at the critical threshold ([more](#blocks-the-tool-lifts-on-its-own)). `QUARANTINE=0` deletes outright and keeps nothing.
+A pruned repo moves to `$AUDIT_DIR/quarantine/<rid>` instead of being deleted, and can be restored for `QUARANTINE_DAYS` (7) days. After that, the next `--apply` run that goes ahead (past the runaway caps and the prompt) deletes it for good, even if that run prunes nothing itself. At or under the critical free-space threshold, such a run empties the whole quarantine if that gives storage room. A quarantine on another disk, or outside a full quota on storage, keeps its copies. No `--apply` run, `quarantine purge` or `quarantine delete --all` deletes a quarantined repo that is listed in `keep.txt` ([more](#blocks-the-tool-lifts-on-its-own)) or that is also in storage, even at the critical threshold. `quarantine delete <rid>` does. When storage shows no repo at all, for example because its disk is not mounted, those three stop with an error. A repo that is both in storage and in the quarantine is left out of the plan, and each run names it. `QUARANTINE=0` deletes outright and keeps nothing.
 
-Deleting a quarantined repo by hand (`rm -rf`) is safe at any time and only costs the ability to restore it.
+To keep the quarantine on another disk, make `quarantine` a symlink to a directory on that disk, not a mount point or a link to one, so an `--apply` run stops when the disk is missing.
+
+The window goes by this machine's clock, so a wrong clock can end it early. On overlayfs and similar, a move can go file by file, so a run that is killed can leave parts of a repo in both places. So can a repo that changes while it moves to another disk. Both copies are kept and each run names them.
+
+Deleting a quarantined repo by hand (`rm -rf`) is safe at any time and only costs the ability to restore it, unless storage holds a copy of it too. Then keep both, since either may be half a repo or lack newer commits.
 
 ```sh
 rad prune quarantine list             # what is held, and for how long

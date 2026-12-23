@@ -2297,6 +2297,28 @@ qout=$(PATH="$ROOT/noflock" "$SCRIPT" quarantine purge 2>&1); qrc=$?
   && ok "without flock a run says it is not kept apart from another, and goes ahead" \
   || no "a missing flock stopped the run, or went unsaid (rc=$qrc)"
 
+# A lock file root made is one the seed user can often read but not write. Reading is enough to
+# take the lock. One the run cannot open at all says nothing about who holds it.
+build_fixture; assert_isolated
+if [ "$(id -u)" = 0 ] || ! command -v flock >/dev/null 2>&1; then
+  skip "a run lock of another user (runs as root, or flock is not installed)"
+else
+  mkdir -p "$AUDIT_DIR/quarantine/zlockq"; touch -d '30 days ago' "$AUDIT_DIR/quarantine/zlockq"
+  : > "$AUDIT_DIR/run.lock"; chmod 444 "$AUDIT_DIR/run.lock"
+  exec 8< "$AUDIT_DIR/run.lock"; flock -n 8
+  "$SCRIPT" quarantine purge >/dev/null 2>&1; held=$?
+  exec 8<&-
+  chmod 000 "$AUDIT_DIR/run.lock"
+  "$SCRIPT" quarantine purge >/dev/null 2>&1; closed=$?
+  [ -d "$AUDIT_DIR/quarantine/zlockq" ]; stayed=$?
+  chmod 444 "$AUDIT_DIR/run.lock"
+  "$SCRIPT" quarantine purge >/dev/null 2>&1; free=$?
+  { [ "$held" = 5 ] && [ "$closed" = 5 ] && [ "$stayed" = 0 ] && [ "$free" = 0 ] \
+      && [ ! -e "$AUDIT_DIR/quarantine/zlockq" ]; } \
+    && ok "a run lock it can only read still keeps a second run out, one it cannot open stops it" \
+    || no "a run went ahead past another user's lock (held $held, closed $closed, free $free)"
+fi
+
 # --- a block a failed removal left is lifted once the repo is spared --- The repo never left
 # storage, and keep.txt spares a repo without unblocking it, so nothing else lifts it.
 build_fixture; assert_isolated
@@ -2501,6 +2523,59 @@ echo zkeptd3 >> "$RSP_HOME/prune-audit/keep.txt"
   && ok "quarantine delete --all empties it, except a repo keep.txt lists" \
   || no "quarantine delete --all left a repo behind, or deleted a kept one"
 
+# Storage may hold only half of a repo it holds too, so --all leaves the copy and naming it
+# is what deletes it.
+mkdir -p "$Q/zdead2"; cp -a "$STORAGE/zfresh4" "$Q/zfresh4"
+out=$("$SCRIPT" quarantine delete --all 2>&1); rc=$?
+[ -d "$Q/zfresh4" ] && [ ! -e "$Q/zdead2" ]; left=$?
+"$SCRIPT" quarantine delete zfresh4 >/dev/null 2>&1; rc2=$?
+{ [ "$left" = 0 ] && [ "$rc" = 0 ] && [ "$rc2" = 0 ] && [ ! -e "$Q/zfresh4" ] \
+    && grep -q 'WARN zfresh4 is in storage and in the quarantine' <<<"$out" \
+    && grep -q 'left 2 repo(s) in .*quarantine delete <rid>' <<<"$out"; } \
+  && ok "quarantine delete --all leaves and names a copy of a repo storage holds too" \
+  || no "quarantine delete --all took a copy of a repo in storage (left=$left rc=$rc, $rc2)"
+
+# A disk that is not mounted shows no repo, and then nothing says which copies are the only ones.
+build_fixture; assert_isolated
+Q="$RSP_HOME/prune-audit/quarantine"; mkdir -p "$Q/zgone1" "$Q/zgone2"
+touch -d "40 days ago" "$Q/zgone1" "$Q/zgone2"; mv "$STORAGE" "$ROOT/unmounted"
+bad=""
+for state in missing empty locked; do
+  case $state in
+    empty)  mkdir "$STORAGE" ;;
+    locked) [ "$(id -u)" != 0 ] || continue
+            rmdir "$STORAGE"; cp -a "$ROOT/unmounted" "$STORAGE"; chmod 000 "$STORAGE" ;;
+  esac
+  for verb in purge "delete --all"; do
+    # shellcheck disable=SC2086
+    out=$("$SCRIPT" quarantine $verb 2>&1); rc=$?
+    { [ "$rc" = 5 ] && [ -d "$Q/zgone1" ] && [ -d "$Q/zgone2" ] \
+        && grep -q 'ABORT: cannot see any repo in .*quarantine delete <rid>' <<<"$out"; } \
+      || bad="$bad $state:$verb:rc=$rc"
+  done
+  grep -qE '^zgone1 .* unknown ' <<<"$("$SCRIPT" quarantine list 2>/dev/null)" \
+    || bad="$bad $state:list"
+done
+"$SCRIPT" quarantine delete zgone1 >/dev/null 2>&1 && [ ! -e "$Q/zgone1" ] || bad="$bad by-name"
+chmod 755 "$STORAGE"
+[ -z "$bad" ] \
+  && ok "with storage not mounted or not readable, only naming a quarantined repo deletes it" \
+  || no "the quarantine lost a repo, or hid why, while storage could not be seen:$bad"
+
+# A repo --all could not delete still takes up disk, so neither it nor list may read as done.
+build_fixture; assert_isolated
+Q="$RSP_HOME/prune-audit/quarantine"
+mkdir -p "$Q/zstuck1/objects/aa"; chmod 555 "$Q/zstuck1/objects"
+"$SCRIPT" quarantine delete --all >/dev/null 2>&1; rc=$?
+listed=$("$SCRIPT" quarantine list 2>&1)
+chmod -R u+w "$Q"
+if [ "$(id -u)" = 0 ]; then skip "a quarantined repo that cannot be deleted (runs as root)"
+else
+  { [ "$rc" = 1 ] && grep -q "$Q/.zstuck1" <<<"$listed"; } \
+    && ok "delete --all exits 1 over a repo it could not delete, and list names what is left" \
+    || no "delete --all or list hid a repo that could not be deleted (rc=$rc)"
+fi
+
 # Every verb builds a path from its argument, so one that is no repo id must never reach rm or
 # mv.
 build_fixture; assert_isolated
@@ -2531,6 +2606,104 @@ out=$("$SCRIPT" quarantine purge 2>&1)
 { [ -d "$Q/zkeptq1" ] && grep -qE '^zkeptq1 .* kept +-$' <<<"$listed"; } \
   && ok "quarantine purge keeps a repo in keep.txt past its window, and list says so" \
   || no "quarantine purge deleted a repo in keep.txt, or list called it due"
+
+# A copy to another disk that is cut short must never pass for the repo: a second restore would
+# leave the half in storage, and the window would then delete the whole one. An object only root
+# can read stops the copy the way a full disk does.
+build_fixture; assert_isolated
+XDISK=$(mktemp -d -p /dev/shm 2>/dev/null) || XDISK=""
+if [ "$(id -u)" = 0 ] || [ -z "$XDISK" ] \
+   || [ "$(stat -c %d "$XDISK")" = "$(stat -c %d "$STORAGE")" ]; then
+  skip "a restore cut short between two disks (runs as root, or /dev/shm is no second disk)"
+else
+  mkdir -p "$AUDIT_DIR"; ln -s "$XDISK" "$AUDIT_DIR/quarantine"; Q="$AUDIT_DIR/quarantine"
+  mv "$STORAGE/zjunk1" "$Q/zjunk1"
+  head_was=$(GIT_DIR="$Q/zjunk1" git rev-parse master)
+  chmod 000 "$Q/zjunk1/objects/${head_was:0:2}/${head_was:2}"
+  "$SCRIPT" quarantine restore zjunk1 >/dev/null 2>&1; rc=$?
+  [ ! -e "$STORAGE/zjunk1" ] && [ -d "$Q/zjunk1" ]; halfgone=$?
+  chmod 444 "$Q/zjunk1/objects/${head_was:0:2}/${head_was:2}"
+  "$SCRIPT" quarantine restore zjunk1 >/dev/null 2>&1; rc2=$?
+  { [ "$rc" = 1 ] && [ "$halfgone" = 0 ] && [ "$rc2" = 0 ] \
+      && GIT_DIR="$STORAGE/zjunk1" git cat-file -e "$head_was^{tree}" 2>/dev/null \
+      && [ -z "$(ls -A "$XDISK")" ] && [ -z "$(find "$STORAGE" -maxdepth 1 -name '.z*')" ]; } \
+    && ok "a restore from another disk that is cut short leaves no half repo, and works again" \
+    || no "a restore cut short left half a repo in storage (rc=$rc, again rc=$rc2)"
+
+  # The whole repo is back, so an original that cannot be deleted must not stop the restore.
+  mv "$STORAGE/zbar8" "$Q/zbar8"; chmod 555 "$Q/zbar8/objects"
+  "$SCRIPT" quarantine restore zbar8 >/dev/null 2>&1; rc=$?
+  { [ "$rc" = 0 ] && [ -d "$STORAGE/zbar8" ] && [ ! -e "$Q/zbar8" ] \
+      && grep -q '^zbar8' "$AUDIT_DIR/keep.txt" \
+      && [ "$(tail -1 "$RSP_HOME/.stub_policy")" = 'seed rad:zbar8' ]; } \
+    && ok "a restore finishes even when the quarantined original cannot be deleted" \
+    || no "a restore stopped halfway over an original it could not delete (rc=$rc)"
+  chmod -R u+w "$XDISK" "$STORAGE"
+
+  # Whoever deletes run.lock lets a second run in, which sweeps or writes this same copy.
+  if command -v flock >/dev/null 2>&1; then
+    mv "$STORAGE/ztwoyr3" "$Q/ztwoyr3"; mkdir "$ROOT/unlock"
+    printf '%s\n' '#!/usr/bin/env bash' "$(command -v cp) \"\$@\"; rc=\$?" \
+      "case \"\$*\" in *ztwoyr3.rad-prune) rm -f '$AUDIT_DIR/run.lock' ;; esac" \
+      'exit $rc' > "$ROOT/unlock/cp"; chmod +x "$ROOT/unlock/cp"
+    PATH="$ROOT/unlock:$PATH" "$SCRIPT" quarantine restore ztwoyr3 >/dev/null 2>&1; rc=$?
+    { [ "$rc" = 1 ] && [ -d "$Q/ztwoyr3" ] && [ ! -e "$STORAGE/ztwoyr3" ]; } \
+      && ok "a copy made while run.lock was deleted never replaces the original" \
+      || no "a copy made while run.lock was deleted replaced the original (rc=$rc)"
+  else
+    skip "a copy made while run.lock is deleted (flock is not installed)"
+  fi
+
+  # Without flock nothing keeps a second command out while a copy is under way. Here a purge
+  # runs just after the copy of zhexid23 is complete, before it has its name.
+  path_without "$ROOT/noflock" flock cp
+  printf '%s\n' '#!/usr/bin/env bash' "$(command -v cp) \"\$@\"; rc=\$?" \
+    "case \"\$*\" in *zhexid23.rad-prune) '$SCRIPT' quarantine purge ;; esac" \
+    'exit $rc' > "$ROOT/noflock/cp"; chmod +x "$ROOT/noflock/cp"
+  head_was=$(GIT_DIR="$STORAGE/zhexid23" git rev-parse master)
+  PATH="$ROOT/noflock" RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+  { GIT_DIR="$Q/zhexid23" git cat-file -e "$head_was^{tree}" 2>/dev/null \
+      || GIT_DIR="$STORAGE/zhexid23" git cat-file -e "$head_was^{tree}" 2>/dev/null; } \
+    && ok "a second command during a copy between disks cannot cost the repo" \
+    || no "a second command during a copy between disks lost the repo"
+fi
+[ -z "$XDISK" ] || { chmod -R u+w "$XDISK"; rm -rf "$XDISK"; }
+
+# A restore cut short by 0.10.1 or older left half the repo in storage, the only whole copy in
+# the quarantine and nothing in keep.txt, so nothing but the check for both places keeps that
+# copy. This half lacks only packed-refs, so git fsck passes it.
+build_fixture; assert_isolated
+Q="$AUDIT_DIR/quarantine"; mkdir -p "$Q"; d="$STORAGE/zjunk1"
+GIT_DIR="$d" git update-ref refs/namespaces/zAnyPeer/refs/heads/work master
+refs_was=$(GIT_DIR="$d" git for-each-ref)
+for ref in heads/master rad/id; do GIT_DIR="$d" git rev-parse "refs/$ref" > "$ROOT/${ref#*/}"; done
+GIT_DIR="$d" git pack-refs --all
+mkdir -p "$d/refs/heads" "$d/refs/rad"
+mv "$ROOT/master" "$d/refs/heads/master"; mv "$ROOT/id" "$d/refs/rad/id"
+cp -a "$d" "$Q/zjunk1"
+rm "$d/packed-refs"; touch -d "10 days ago" "$d"
+bad=""
+GIT_DIR="$d" git fsck --connectivity-only >/dev/null 2>&1 || bad=" fsck"
+grep -qE '^zjunk1 .* kept ' <<<"$("$SCRIPT" quarantine list 2>/dev/null)" || bad="$bad list"
+for by in window critical purge restore; do
+  touch -d "40 days ago" "$Q/zjunk1"
+  case $by in
+    window)   out=$(DISK_AWARE=0 RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1) ;;
+    critical) touch "$Q/zjunk1"   # inside its window, so only the critical disk is after it
+              out=$(DISK_AWARE=1 PRESSURE_CRIT_PCT=100 PRESSURE_CRIT_GB=999999 RULES=A \
+                      "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1) ;;
+    purge)    out=$("$SCRIPT" quarantine purge 2>&1) ;;
+    restore)  out=$("$SCRIPT" quarantine restore zjunk1 2>&1) && bad="$bad restore:rc=0" ;;
+  esac
+  [ "$(GIT_DIR="$Q/zjunk1" git for-each-ref 2>/dev/null)" = "$refs_was" ] || bad="$bad $by:gone"
+  # No check of the two copies tells for sure which one holds everything.
+  { grep -qi 'zjunk1 is in storage and in the quarantine.*keep both' <<<"$out" \
+      && ! grep -q 'delete' <<<"$(grep 'zjunk1 is in storage' <<<"$out")"; } || bad="$bad $by:advice"
+done
+[ -d "$d" ] && ! grep -qx 'block rad:zjunk1' "$RSP_HOME/.stub_policy" || bad="$bad planned"
+[ -z "$bad" ] \
+  && ok "a quarantined copy stays, and is named, while storage holds the repo too" \
+  || no "a quarantined copy that may be the only whole one was deleted or not named:$bad"
 
 # --- the run cache --- Rules F and G read every repo's contents and reuse their per-repo
 # output between runs. The danger is a verdict resting on evidence that is no longer true.
@@ -2730,6 +2903,13 @@ pending=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_PCT=0 "$SCRIPT" 2>
 { ! has "$pending" "zbig2" && ! grep -q 'are left for a later run' <<<"$pending"; } \
   && ok "a copy still in the quarantine counts toward the target, so a second run prunes no more for it" \
   || no "rules B and C pruned again for space the quarantine is about to free"
+# The biggest repo in the quarantine too: it cannot go and neither can its copy, so neither
+# counts as freed and the next repo goes instead.
+mv "$RSP_HOME/prune-audit/quarantine/zrecentq" "$RSP_HOME/prune-audit/quarantine/zbig2"
+stuck=$(env PATH="$fakedf:$PATH" $small PRUNE_TARGET_MARGIN_PCT=0 "$SCRIPT" 2>&1)
+{ ! has "$stuck" "zbig2" && has "$stuck" "ztwoyr3" && grep -q 'WARN zbig2 is in' <<<"$stuck"; } \
+  && ok "a repo in storage and in the quarantine does not count toward the target" \
+  || no "rules B and C counted on space from a repo that cannot be pruned"
 
 # --- the defaults on a small disk --- Every setting at its default, on a fake 30 GB disk with
 # 5.9 GB free. Pressure rises under 20% free (6 GB), and rules B and C stop 5% of the disk
@@ -2884,16 +3064,18 @@ out=$(DISK_AWARE=0 RULES='' "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1)
   && ok "RULES= means no rules, not the default set" \
   || no "an empty RULES fell back to running every rule"
 
-# At the critical threshold the disk cannot afford recovery copies, so the whole quarantine
-# goes, window or not. keep.txt still holds.
+# At the critical threshold the disk cannot afford recovery copies, so the quarantine goes,
+# window or not. A repo in keep.txt or also in storage stays, and the summary counts it.
 build_fixture; assert_isolated
 Q="$RSP_HOME/prune-audit/quarantine"
-mkdir -p "$Q/zfreshquar" "$Q/zkeptquar"
+mkdir -p "$Q/zfreshquar" "$Q/zkeptquar" "$Q/zfresh4"
 echo zkeptquar > "$RSP_HOME/prune-audit/keep.txt"
 out=$(DISK_AWARE=1 PRESSURE_CRIT_PCT=100 PRESSURE_CRIT_GB=999999 ABS_SIZE_FLOOR_MB=1 \
         PRESSURE_RELAX_PCT=1 PRESSURE_RELAX_GB=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1)
-{ [ ! -e "$Q/zfreshquar" ] && grep -q 'emptied the whole quarantine' <<<"$out"; } \
-  && ok "a critical disk empties the whole quarantine, window or not" \
+{ [ ! -e "$Q/zfreshquar" ] && ! grep -q 'emptied the whole quarantine' <<<"$out" \
+    && grep -q 'critical .*: purged 1 repo(s) out of quarantine' <<<"$out" \
+    && grep -q '2 repo(s) in .*keep.txt or also in storage stay in it' <<<"$out"; } \
+  && ok "a critical disk empties the quarantine, window or not, and counts what stays" \
   || no "quarantine held disk hostage at the critical free-space threshold"
 [ -d "$Q/zkeptquar" ] \
   && ok "a critical disk leaves a repo in keep.txt in the quarantine" \
@@ -3549,7 +3731,7 @@ rc=$?
 # and whom its document thanks by did:key, is listed and must not prune it: only the document's
 # delegates count. zpin6 and its delegate are listed; the pin wins, and the delegate is not
 # blocked, which would stop the pinned repo's updates. An unfetched repo id is blocked ahead of
-# it. This node's own identity is listed too, and must be ignored. zcode4 was just written,
+# it, and so is zbar8, which the quarantine holds too. This node's own identity is listed too, and must be ignored. zcode4 was just written,
 # as a repo still arriving is, and is pruned anyway. The file ends without a newline and has
 # a CRLF, as hand-edited ones may. A history where no rule plans far above its usual shows
 # the deny list is not held back.
@@ -3559,7 +3741,8 @@ touch "$STORAGE/zcode4"
 printf '%s\n' "rad:zcode4            # by repo id" "did:key:$(dlg zfarm1)"$'\r' \
        "$STRANGER_NID" "rad:zpin6" "did:key:$(dlg zpin6)" "not-an-id" "did:key:$RSP_NID" \
        > "$AUDIT_DIR/deny.txt"
-printf 'zUnfetchedRepo9' >> "$AUDIT_DIR/deny.txt"
+printf 'zbar8\nzUnfetchedRepo9' >> "$AUDIT_DIR/deny.txt"
+mkdir -p "$AUDIT_DIR/quarantine"; cp -a "$STORAGE/zbar8" "$AUDIT_DIR/quarantine/zbar8"
 # Three documents heartwood accepts but does not write. zfarm1's opens with a "delegates"
 # nested in its payload, naming a decoy, so its delegate must come from the top level. zcode6's
 # nests the listed delegate and names somebody else on top, so it is not denied. zcode7's
@@ -3580,7 +3763,7 @@ iddoc zcode6 "$(nested "$(dlg zfarm1)")$(top "$(dlg zdecoy)")"
 escaped="did:key:\\u007a$(dlg zfarm1 | cut -c2-)"
 iddoc zcode7 "{\"delegates\":[\"$escaped\"],\"payload\":{},\"threshold\":1}"
 dry=$(RATCHET_FLOOR=0 "$SCRIPT" 2>&1)
-{ [ ! -e "$RSP_HOME/.stub_block" ] && grep -q 'The deny list blocks 3 ids' <<<"$dry" \
+{ [ ! -e "$RSP_HOME/.stub_block" ] && grep -q 'The deny list blocks 4 ids' <<<"$dry" \
   && grep -qx '#          rad:zUnfetchedRepo9' <<<"$dry" \
   && grep -qx "zfarm1"$'\t'"delegate $(dlg zfarm1)" "$AUDIT_DIR/last-run/deny-repos.tsv"; } \
   && ok "a dry run lists what the deny list would block and why, and blocks nothing" \
@@ -3608,6 +3791,10 @@ out=$(RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
   && grep -q $'^blocked-denied\trad:zUnfetchedRepo9$' "$AUDIT_DIR"/prune-2*Z.log; } \
   && ok "a listed id with no repo here is blocked ahead of it, and the block is logged" \
   || no "the deny list left an unfetched repo or an identity unblocked"
+{ grep -qx 'rad:zbar8' "$RSP_HOME/.stub_block" && [ -d "$STORAGE/zbar8" ] \
+  && [ -d "$AUDIT_DIR/quarantine/zbar8" ]; } \
+  && ok "a denied repo in storage and in the quarantine is blocked, and both copies stay" \
+  || no "a denied repo in storage and in the quarantine was left unblocked, or lost a copy"
 grep -q "not-an-id is neither a repo id nor an identity" <<<"$out" \
   && ok "a deny line that names nothing is called out" \
   || no "a malformed deny line was dropped without a word"

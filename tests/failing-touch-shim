@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Test double for `touch`: refuses any path inside a quarantine and forwards everything else.
-# Put its dir first on PATH to make the prune's re-dating step fail while the move itself
-# works, which is the shape of a quarantine on a filesystem that will not take a timestamp.
+# Test double for `touch`: refuses any path inside a quarantine and any repo in storage, and
+# forwards everything else. Put its dir first on PATH to make the prune's dating fail while the
+# move itself works, which is the shape of a quarantine on a filesystem that will not take a
+# timestamp.
 set -uo pipefail
 # The shim's dir leads PATH, so the rest of PATH holds the real one (getconf PATH has none
 # in a Nix build)
 real=$(PATH=${PATH#"${0%/*}:"} command -v touch)
 for a in "$@"; do
   case "$a" in
-    */quarantine/*) exit 1 ;;
+    */quarantine/*|*/storage/z*) exit 1 ;;
   esac
 done
 exec "$real" "$@"

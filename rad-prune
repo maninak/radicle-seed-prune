@@ -236,7 +236,8 @@
 # SAFETY
 #   A pruned repo is moved to AUDIT_DIR/quarantine and deleted QUARANTINE_DAYS later. Every
 #   repo there was unseeded and blocked before it was moved, so nothing on the node points at
-#   the quarantine. rm -rf on it is safe at any moment and costs only the ability to restore.
+#   the quarantine. rm -rf on it is safe at any moment and costs only the ability to restore,
+#   unless storage holds a copy of it too.
 #   Per-run runaway caps abort a suspiciously large plan unless --force. Deleting a blocked
 #   repo's dir with the node running is safe. After a large first run, `sudo systemctl
 #   restart radicle-node` (or --restart-node) clears the stale "inventory announce limit" log
@@ -1071,8 +1072,10 @@ OPTIONS
 QUARANTINE VERBS
   list             what is held, how long it has been held, and when each entry goes
   restore <rid>... put it back in storage, clear the block, re-seed it, and add it to keep.txt
-  delete <rid>...  delete it now instead of waiting; --all deletes everything held
-  purge            delete everything already past its window
+  delete <rid>...  delete it now instead of waiting; --all leaves those
+                   in keep.txt or also in storage, and needs storage mounted
+  purge            delete everything already past its window, except what --all leaves,
+                   and needs storage mounted too
   files <rid>      print its images, video, audio and archives as rows to append to
                    deny-files.tsv
 
@@ -1338,10 +1341,10 @@ fi
 # discard their errors. A missing binary fails the same way for every repo and reads as
 # unreadable storage, so it is named here, before any repo is read.
 # The quarantine verbs need these too. `restore` uses dirname, sync and tail via keep_add.
-need="basename cut date dirname du grep mkdir mv rm stat sync tail"
+need="basename cp cut date dirname du grep mkdir mv readlink rm stat sync tail"
 # A scan's extra needs. `nproc` is omitted since its one call has a fallback.
 if [ "$CMD" != quarantine ]; then
-  need="$need awk cat cp df find git head jq mktemp od sed sha1sum sort tail touch tr"
+  need="$need awk cat df find git head jq mktemp od sed sha1sum sort tail touch tr"
   need="$need iconv uniq wc xargs"
 fi
 if [ "$QVERB" = files ]; then need="$need awk git jq od"; fi
@@ -1424,8 +1427,8 @@ if [ "$CMD" != quarantine ] || [ "$QVERB" = restore ]; then
     || { echo "no rad at '$RAD' (set RAD=/path/to/rad)" >&2; exit 1; }
 fi
 
-# The other quarantine verbs touch only the quarantine and must work with storage unmounted.
-# `restore` moves a repo back into storage, so it needs it.
+# `restore` moves a repo back into storage, so it needs it. `purge` and `delete --all` ask
+# quar_need_storage, and the other quarantine verbs must work with storage unmounted.
 if [ "$CMD" != quarantine ] || [ "$QVERB" = restore ]; then
   [ -d "$STORAGE" ] || { echo "no storage dir at $STORAGE" >&2; exit 1; }
   # Else an unreadable storage dir scans zero repos and reports "prune 0 repos".
@@ -1498,11 +1501,12 @@ esac
   exit 2
 }
 # A second run that changes storage or the quarantine stops before touching anything, since
-# it could delete, as an older copy, a repo the first just quarantined. The lock is the open
+# it could delete or write the same copy of a repo as the first. The lock is the open
 # fd $lock_fd, inherited by workers and git, so it holds until all of them exit. The shell
 # picks the fd so a later exec of a fixed number cannot close it. flock exits 75 only when
 # another process holds the lock; any other failure is reported as itself.
 lock_needed=0
+lock_held=0
 if [ "$CMD" = quarantine ]; then
   case $QVERB in restore|delete|purge) lock_needed=1 ;; esac
 elif [ "$APPLY" = 1 ] || [ "$BLOCK_PEERS" = 1 ]; then
@@ -1513,7 +1517,13 @@ if [ "$lock_needed" = 1 ] && [ -d "$AUDIT_DIR" ]; then
   if ! command -v flock >/dev/null 2>&1; then
     echo "# WARN flock is not installed, so nothing stops a second rad prune run changing" \
          "storage or the quarantine while this one does." >&2
-  elif ! { exec {lock_fd}>> "$lock_file"; } 2>/dev/null; then
+  # Read-only is enough to lock a file another user made.
+  elif ! { exec {lock_fd}>> "$lock_file" || exec {lock_fd}< "$lock_file"; } 2>/dev/null; then
+    if [ -e "$lock_file" ]; then
+      echo "# ABORT: cannot open $lock_file, so another rad prune run may be changing storage or" \
+           "the quarantine. Nothing was touched. Make it readable for this user." >&2
+      exit 5
+    fi
     echo "# WARN cannot open $lock_file, so nothing stops a second rad prune run changing" \
          "storage or the quarantine while this one does." >&2
   else
@@ -1526,16 +1536,110 @@ if [ "$lock_needed" = 1 ] && [ -d "$AUDIT_DIR" ]; then
     lock_err=$(flock $lock_wait -E 75 "$lock_fd" 2>&1) || lock_rc=$?
     if [ "$lock_rc" = 75 ]; then
       echo "# ABORT: another rad prune run is changing storage or the quarantine (it holds" \
-           "$lock_file). Nothing was touched." >&2
+           "$lock_file). Nothing was touched. Do not delete that file. The lock ends with the" \
+           "run." >&2
       exit 5
     elif [ "$lock_rc" != 0 ]; then
       echo "# WARN cannot lock $lock_file ($lock_err), so nothing stops a second rad prune" \
            "run changing storage or the quarantine while this one does." >&2
+    else
+      lock_held=1
     fi
   fi
 fi
 [ -n "$OUR_NID" ] \
   || echo "# WARN could not determine our NID; seed counts will include us" >&2
+
+# A copy not finished yet and a repo being deleted are named .<rid>.rad-prune, which the node
+# and the scan both skip. That is never the only copy of a repo to keep.
+# Deletes hidden directory $1, or says that part of it stays.
+clear_hidden() {
+  rm -rf -- "$1" 2>/dev/null && return 0
+  echo "# WARN could not delete all of $1, so what is left still takes up disk." >&2
+  return 1
+}
+# Deletes repo directory $1. It is renamed first, so a deletion cut short leaves no half repo
+# under a repo's name.
+drop_repo() {
+  local gone="${1%/*}/.${1##*/}.rad-prune"
+  [ ! -e "$gone" ] || clear_hidden "$gone" || return 1
+  mv -T -- "$1" "$gone" || return 1
+  clear_hidden "$gone"
+}
+# Prints the refs of repo directory $1, and nothing for one git cannot read, which can still move.
+refs_of() {
+  GIT_DIR="$1" git for-each-ref --format='%(objectname) %(refname)' 2>/dev/null || true
+}
+# True when a push changed repo directory $1 since its refs read $2. One that shows no refs is
+# gone or unreadable, not pushed to, and its copy may be all that is left.
+pushed_since() {
+  local refs
+  refs=$(refs_of "$1")
+  [ -n "$refs" ] && [ "$refs" != "$2" ]
+}
+# Moves repo directory $1 to $2, which must not exist. Returns 0 once the whole repo has its
+# new name, even if part of the original could not be deleted, which clear_hidden reports.
+# Between two disks, `mv` copies onto the new name, so a full disk or a kill leaves half a repo
+# that passes for the whole one. Here the copy is hidden until it is complete and on disk.
+# Date $3, if given, goes on the copy first, or a run killed while it deletes the original
+# would leave a copy already past its window. On one disk it goes on the original, for the same
+# reason, and a move that fails takes it off again, or the repo would pass for a fetch still
+# arriving.
+move_repo() {
+  local from=$1 to=$2 date=${3:-} copy="${2%/*}/.${2##*/}.rad-prune" was refs
+  # The mount is compared too, because btrfs gives each subvolume its own device number.
+  if [ "$(stat -L -c '%d %m' -- "${from%/*}")" = "$(stat -L -c '%d %m' -- "${to%/*}")" ]; then
+    was=$(stat -c %Y -- "$from") || return 1
+    [ -z "$date" ] || touch -c -d "$date" -- "$from" 2>/dev/null || true
+    mv -T -- "$from" "$to" && return
+    [ -z "$date" ] || touch -c -d "@$was" -- "$from" 2>/dev/null || true
+    return 1
+  fi
+  refs=$(refs_of "$from")
+  [ ! -e "$copy" ] || clear_hidden "$copy" || return 1
+  if ! cp -aT -- "$from" "$copy" || ! sync -f -- "$copy"; then
+    # A push can be what made it fail.
+    if pushed_since "$from" "$refs"; then echo "$from changed while it was copied" >&2; fi
+    clear_hidden "$copy" || true
+    return 1
+  fi
+  # A push during the copy may be missing from it, whole or in part, and would go with the
+  # original. Compared with the refs from before the copy, since one may arrive half-way.
+  if pushed_since "$from" "$refs" || [ "$(refs_of "$copy")" != "$refs" ]; then
+    echo "$from changed while it was copied" >&2
+    clear_hidden "$copy" || true
+    return 1
+  fi
+  # -c, so a copy another process removed is not made again as an empty file.
+  [ -z "$date" ] || touch -c -d "$date" -- "$copy" 2>/dev/null || true
+  [ -d "$copy" ] || { echo "$copy disappeared before it was complete" >&2; return 1; }
+  # Once somebody deletes the lock file, another run can lock a new one and sweep or write this
+  # same copy, so it may not be whole. It stays, since it may be the other run's by now.
+  if [ "$lock_held" = 1 ] && ! [ "$lock_file" -ef "/proc/self/fd/$lock_fd" ]; then
+    echo "$lock_file was replaced during the copy" >&2
+    return 1
+  fi
+  mv -T -- "$copy" "$to" || { clear_hidden "$copy" || true; return 1; }
+  sync -- "${to%/*}" || return 1
+  # The last look. The original goes only if its refs read as before, or it is gone already.
+  # Any other answer can mean that either copy holds what the other lacks, so both stay.
+  if [ -e "$from" ] && [ "$(refs_of "$from")" != "$refs" ]; then
+    echo "$from changed while it was copied, so the copy in $to stays too" >&2
+    return 1
+  fi
+  drop_repo "$from" || true
+}
+# Deletes what a run that was cut short left hidden. Only under the lock, since without it
+# another run may still be writing one of these.
+if [ "$lock_held" = 1 ]; then
+  ncleared=0
+  for d in "$STORAGE"/.z*.rad-prune "$quar"/.z*.rad-prune; do
+    [ -d "$d" ] || continue
+    if clear_hidden "$d"; then ncleared=$((ncleared + 1)); fi
+  done
+  [ "$ncleared" = 0 ] \
+    || echo "# deleted $(count "$ncleared" leftover leftovers) of a run that was cut short." >&2
+fi
 
 now=$(date +%s)
 fresh_cut=$(( now - FRESH_GUARD_DAYS*86400 ))
@@ -1545,7 +1649,7 @@ run_ts=$(date -u +%FT%TZ)
 # --------------------------------------------------------------------- quarantine subcommands
 # These verbs need no scan, plan or running node, so they act here and exit. Every
 # quarantined repo was unseeded and blocked first, so the node holds no reference to it and
-# deleting one by hand loses only the restore.
+# deleting one by hand loses only the restore, unless storage holds a copy of it too.
 # Prepends a header saying what the file is, for someone opening the audit dir without the
 # README. A file already opening with "#" is left alone, so reworded headers never stack.
 # The copy is written beside it and moved over in one step, so a full disk costs only the
@@ -1651,43 +1755,61 @@ keep_ids() {
     done
   done < "$KEEP_FILE"
 }
-# True when keep list $2 keeps quarantined copy $1. Once the repo is back in storage, the
-# copy left behind is no longer the kept repo and its window runs as usual.
-quar_kept() {
-  local rid=${1##*/}
-  grep -qxF -- "$rid" <<<"$2" && [ ! -e "$STORAGE/$rid" ]
+# True when storage shows a repo. A disk that is not mounted shows none, and then nothing says
+# which quarantined copies storage holds too.
+storage_seen() {
+  [ -r "$STORAGE" ] && [ -x "$STORAGE" ] \
+    && [ -n "$(find "$STORAGE/" -mindepth 1 -maxdepth 1 -type d -name 'z*' -print -quit \
+                 2>/dev/null)" ]
+}
+# True when quarantined copy $1 may be deleted without the operator naming it: keep list $2
+# does not name it and storage, seen just now, does not hold the repo. If it does, either copy
+# may be half a repo, since a move cut short by 0.10.1 or older leaves one. Storage is checked
+# last, so a disk unmounted in between keeps the copy.
+quar_may_delete() {
+  ! grep -qxF -- "${1##*/}" <<<"$2" && [ ! -e "$STORAGE/${1##*/}" ] && storage_seen
+}
+# Stops what would delete from the quarantine while storage shows no repo.
+quar_need_storage() {
+  if storage_seen || ! compgen -G "$quar/z*" >/dev/null; then return 0; fi
+  echo "# ABORT: cannot see any repo in $STORAGE, so nothing is deleted from the quarantine," \
+       "since storage may hold some of these repos too. Check that its disk is mounted. To" \
+       "delete one anyway: $SELF_CMD quarantine delete <rid>" >&2
+  exit 5
+}
+# Prints the id of every repo in storage and in the quarantine.
+quar_both() {
+  local d
+  for d in "$quar"/z*; do
+    if [ -d "$d" ] && [ -e "$STORAGE/${d##*/}" ]; then printf '%s\n' "${d##*/}"; fi
+  done
+}
+quar_warn_both() {
+  local rid
+  while IFS= read -r rid; do
+    echo "# WARN $rid is in storage and in the quarantine, and no run prunes or purges either" \
+         "copy. Keep both, since either may be half a repo or lack newer commits." >&2
+  done < <(quar_both)
 }
 
 # When a quarantined repo becomes deletable, in seconds. `find -mtime +N` means "older than
 # N+1 days", so a repo shown as due would survive the next purge by a day.
 quar_cut=$(( now - QUARANTINE_DAYS*86400 + QUAR_SLACK_SECS ))
-# Prints every quarantined repo past its window. A kept repo never falls due, and none does
-# while the keep file cannot be read.
-quar_expired() {
-  local d born kept
+# Prints every quarantined repo a purge may delete, now ($1 = due) or once its window ends
+# ($1 = waiting). None while the keep file cannot be read.
+quar_purgeable() {
+  local d born kept when
   if ! kept=$(keep_ids); then
-    echo "# WARN cannot read $KEEP_FILE, so nothing is deleted from the quarantine." >&2
+    [ "$1" = waiting ] \
+      || echo "# WARN cannot read $KEEP_FILE, so nothing is deleted from the quarantine." >&2
     return 0
   fi
   for d in "$quar"/z*; do
     [ -d "$d" ] || continue
-    quar_kept "$d" "$kept" && continue
     born=$(stat -c %Y "$d" 2>/dev/null) || continue    # it can vanish under a parallel purge
     [ -n "$born" ] || continue
-    [ "$born" -le "$quar_cut" ] && printf '%s\n' "$d"
-  done
-}
-# Prints every quarantined repo still inside its window, which a later purge frees. A kept
-# repo is left out, since it never falls due. Prints nothing when keep.txt is unreadable.
-quar_in_window() {
-  local d born kept
-  kept=$(keep_ids) || return 0
-  for d in "$quar"/z*; do
-    [ -d "$d" ] || continue
-    quar_kept "$d" "$kept" && continue
-    born=$(stat -c %Y "$d" 2>/dev/null) || continue
-    [ -n "$born" ] || continue
-    [ "$born" -gt "$quar_cut" ] && printf '%s\n' "$d"
+    when=due; [ "$born" -le "$quar_cut" ] || when=waiting
+    if [ "$when" = "$1" ] && quar_may_delete "$d" "$kept"; then printf '%s\n' "$d"; fi
   done
 }
 # Deletes what is past its window. An --apply run calls it once nothing can stop the run, so
@@ -1696,35 +1818,37 @@ quar_purge_expired() {
   [ "$QUARANTINE" = 1 ] || return 0
   local d purged=0
   while IFS= read -r d; do
-    rm -rf -- "$d" && purged=$((purged+1))
-  done < <(quar_expired)
+    drop_repo "$d" && purged=$((purged+1))
+  done < <(quar_purgeable due)
   [ "$purged" = 0 ] || echo "# purged $purged repo(s) out of quarantine after" \
                             "${QUARANTINE_DAYS}d; they are gone for good now."
   return 0
 }
 # Ignores the window once free space hits the critical threshold, since a full disk cannot
-# afford recovery copies. Kept repos stay. A quarantine whose deletion gives storage no room,
-# such as one on another disk, keeps its copies. A function because its two calls sit far apart.
+# afford recovery copies. A quarantine whose deletion gives storage no room, such as one on
+# another disk, keeps its copies. A function because its two calls sit far apart.
 quar_purge_all_if_critical() {
   [ "$QUARANTINE" = 1 ] && [ "$DISK_AWARE" = 1 ] \
     && awk -v a="$free_eff" -v c="$crit_free" 'BEGIN{exit !(a <= c)}' \
     && [ -d "$quar" ] && quar_gives_room || return 0
-  local d purged=0 spared=0 kept
+  local d purged=0 stay=0 failed=0 kept
   if ! kept=$(keep_ids); then
     echo "# WARN cannot read $KEEP_FILE, so the quarantine is not emptied." >&2
     return 0
   fi
   for d in "$quar"/z*; do
     [ -e "$d" ] || continue
-    if quar_kept "$d" "$kept"; then spared=$((spared+1)); continue; fi
-    rm -rf -- "$d" && purged=$((purged+1))
+    if ! quar_may_delete "$d" "$kept"; then stay=$((stay+1))
+    elif drop_repo "$d"; then purged=$((purged+1))
+    else failed=$((failed+1)); fi
   done
-  [ "$purged" = 0 ] \
-    || echo "# disk is at the critical free-space threshold: emptied the whole quarantine" \
-            "($purged)."
-  [ "$purged" = 0 ] || [ "$spared" = 0 ] \
-    || echo "#   $spared repo(s) in $KEEP_FILE stay in it."
-  return 0
+  [ $((purged + stay + failed)) != 0 ] || return 0
+  if [ $((stay + failed)) = 0 ]; then
+    echo "# disk is at the critical free-space threshold: emptied the whole quarantine ($purged)."
+  else
+    echo "# disk is at the critical free-space threshold: purged $purged repo(s) out of quarantine."
+  fi
+  [ "$stay" = 0 ] || echo "#   $stay repo(s) in $KEEP_FILE or also in storage stay in it."
 }
 
 # Repos back in storage are announced again when the node starts, so the operator is told to
@@ -1744,10 +1868,13 @@ if [ "$CMD" = quarantine ]; then
   case "$QVERB" in
     list)
       found=0; total_bytes=0
-      # The purge deletes nothing in the keep file, and none at all while it cannot be read.
+      # The purge deletes nothing in the keep file, and nothing at all while it cannot read that
+      # file or see storage.
       if ! kept=$(keep_ids); then
         kept=unreadable
         echo "# WARN cannot read $KEEP_FILE, so nothing is deleted from the quarantine." >&2
+      elif ! storage_seen; then
+        kept=unreadable
       fi
       # Each repo's verdict and name from the audit logs, so a wrong verdict shows without
       # looking ids up. A repo no log names shows -. Logs before 0.8.0 hold names as their
@@ -1782,7 +1909,7 @@ if [ "$CMD" = quarantine ]; then
         fi
       fi
       if [ "$kept" != unreadable ]; then
-        while read -r k; do [ -n "$k" ] && keep_set[$k]=1; done <<<"$kept"
+        while read -r k; do [ -n "$k" ] && keep_set[$k]=1; done < <(echo "$kept"; quar_both)
       fi
       qrows=(); sizes=()
       for d in "${dirs[@]}"; do
@@ -1792,7 +1919,7 @@ if [ "$CMD" = quarantine ]; then
         held=$(( (now - born) / 86400 ))
         if [ "$kept" = unreadable ]; then
           left=unknown
-        elif [ -n "${keep_set[$rid]:-}" ] && [ ! -e "$STORAGE/$rid" ]; then
+        elif [ -n "${keep_set[$rid]:-}" ]; then
           left=kept
         elif [ "$born" -le "$quar_cut" ]; then
           left=due
@@ -1818,8 +1945,24 @@ if [ "$CMD" = quarantine ]; then
         echo
         echo "# $(count "$found" repo repos), $(numfmt --to=iec --suffix=B "$total_bytes")." \
              "To put one back: $SELF_CMD quarantine restore <rid>"
+        storage_seen || echo "# WARN cannot see any repo in $STORAGE, so nothing but" \
+                             "\`$SELF_CMD quarantine delete <rid>\` deletes these." >&2
+        quar_warn_both
       else
         echo "# nothing in quarantine ($quar)"
+      fi
+      # Hidden from the rows above, but they take up disk all the same.
+      hidden=()
+      for d in "$quar"/.z*.rad-prune "$STORAGE"/.z*.rad-prune; do
+        [ -d "$d" ] && hidden+=("$d")
+      done
+      if [ ${#hidden[@]} -gt 0 ]; then
+        # Without flock no run knows it is alone, so none clears these up.
+        next="The next --apply run clears them up, or says which it cannot:"
+        command -v flock >/dev/null 2>&1 \
+          || next="An --apply run clears them up only once flock is installed:"
+        echo "# Left by a run that was cut short or could not delete everything. $next"
+        du -sh -- "${hidden[@]}" 2>/dev/null | sed 's/^/#   /'
       fi
       ;;
     restore)
@@ -1841,10 +1984,16 @@ if [ "$CMD" = quarantine ]; then
         # blocked and condemned, so only the move is skipped. Everything after it is idempotent.
         [ -d "$quar/$rid" ] || { [ -d "$STORAGE/$rid" ] && [ -n "$(pruned_as "$rid")" ]; } \
           || { echo "# not in quarantine: $rid" >&2; verb_rc=1; continue; }
-        if [ -e "$STORAGE/$rid" ]; then
+        if [ -e "$STORAGE/$rid" ] && [ -d "$quar/$rid" ]; then
+          # No advice on which one to delete, since no pair of git commands proves it. Neither
+          # sees a commit that only a copy without its refs or HEAD still holds.
+          echo "# $rid is in storage and in the quarantine, so nothing was restored. Keep both," \
+               "since either may be half a repo or lack newer commits." >&2
+          verb_rc=1; continue
+        elif [ -e "$STORAGE/$rid" ]; then
           echo "# already back in storage, leaving that copy alone: $rid" >&2
         else
-          mv -- "$quar/$rid" "$STORAGE/$rid" \
+          move_repo "$quar/$rid" "$STORAGE/$rid" \
             || { echo "# restore failed: $rid" >&2; verb_rc=1; continue; }
         fi
         # Moving the directory back is half the undo, since a blocked repo neither replicates
@@ -1882,20 +2031,24 @@ if [ "$CMD" = quarantine ]; then
     delete)
       ndel=0
       if [ "${QARGS[0]:-}" = --all ]; then
-        # --all leaves kept repos for the next run to put back; deleting one takes naming it.
+        # --all leaves kept repos for the next run to put back, and copies of repos storage
+        # holds too. Deleting one takes naming it. Both are documented, so the exit is still 0.
         # With an unreadable keep file any repo could be kept, so nothing is deleted.
+        quar_need_storage
         kept=$(keep_ids) \
           || { echo "# cannot read $KEEP_FILE, so nothing is deleted from the quarantine." >&2
                exit 5; }
-        nkept=0
+        nleft=0
+        quar_warn_both
         for d in "$quar"/z*; do
           [ -e "$d" ] || continue
-          if quar_kept "$d" "$kept"; then nkept=$((nkept+1)); continue; fi
-          if rm -rf -- "$d"; then ndel=$((ndel+1)); else verb_rc=1; fi
+          if ! quar_may_delete "$d" "$kept"; then nleft=$((nleft+1))
+          elif drop_repo "$d"; then ndel=$((ndel+1))
+          else verb_rc=1; fi
         done
-        [ "$nkept" = 0 ] \
-          || echo "# left $nkept repo(s) that $KEEP_FILE lists; the next --apply run puts" \
-                  "them back, or names any it cannot. To delete one anyway:" \
+        [ "$nleft" = 0 ] \
+          || echo "# left $nleft repo(s) in $KEEP_FILE or also in storage. The next --apply run" \
+                  "puts back those only in $KEEP_FILE. To delete one anyway:" \
                   "$SELF_CMD quarantine delete <rid>"
       else
         [ "${#QARGS[@]}" -gt 0 ] \
@@ -1904,7 +2057,7 @@ if [ "$CMD" = quarantine ]; then
           rid=${rid#rad:}
           is_rid "$rid" || { echo "# not a repo id: $rid" >&2; verb_rc=1; continue; }
           [ -d "$quar/$rid" ] || { echo "# not in quarantine: $rid" >&2; verb_rc=1; continue; }
-          if rm -rf -- "${quar:?}/$rid"; then ndel=$((ndel+1)); else verb_rc=1; fi
+          if drop_repo "$quar/$rid"; then ndel=$((ndel+1)); else verb_rc=1; fi
         done
       fi
       echo "# deleted $ndel repo(s) for good."
@@ -1912,9 +2065,11 @@ if [ "$CMD" = quarantine ]; then
     purge)
       # The same window a prune run applies, on demand.
       npurge=0
+      quar_need_storage
+      quar_warn_both
       while IFS= read -r d; do
-        if rm -rf -- "$d"; then npurge=$((npurge+1)); else verb_rc=1; fi
-      done < <(quar_expired)
+        if drop_repo "$d"; then npurge=$((npurge+1)); else verb_rc=1; fi
+      done < <(quar_purgeable due)
       echo "# purged $npurge repo(s) past the ${QUARANTINE_DAYS}d window."
       ;;
     files)
@@ -2137,7 +2292,7 @@ fi
 quar_due=0
 if [ "$QUARANTINE" = 1 ] && [ -d "$quar" ]; then
   # Summed line by line: xargs splits a long list over several du calls, each with a total.
-  quar_due=$(quar_expired | xargs -r -d '\n' du -sb 2>/dev/null \
+  quar_due=$(quar_purgeable due | xargs -r -d '\n' du -sb 2>/dev/null \
                | awk '{ s += $1 } END { printf "%.0f", s }') || true
 fi
 free_eff=$(free_after_purge "${quar_due:-0}")
@@ -2552,7 +2707,7 @@ if [ "$CMD" = check-mine ]; then
   done < <(awk '{ for (i = 1; i <= NF; i++)
                     if ($i ~ /^rad:z[1-9A-HJ-NP-Za-km-z]+$/) { print substr($i, 5); break } }' \
               "$tmp/ls-own")
-  find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
+  find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' \
     | grep -vxFf "$tmp/check-repos" > "$tmp/excluded" || true
 fi
 # Once prefixes are dropped, an identity is 48 characters and a repo id under 40. A token
@@ -2862,9 +3017,10 @@ fi
 # default "allow" policy fetches the repo again. A repo this tool pruned and still holds the
 # block for (never lifted, not blocked before the prune), that now has no policy row at all and
 # has not been fetched back into storage, is blocked again by --apply. One fetched back is
-# left to the rules, which judge it again. Any row, seed or block, is someone's choice and
-# stays, and so does a repo pinned, private, our own or kept. A listing that fails or names no
-# repo at all, or an unreadable log that may hold a lift, re-blocks nothing, with a WARN.
+# left to the rules, which judge it again unless the quarantine still holds a copy. Any row,
+# seed or block, is someone's choice and stays, and so does a repo pinned, private, our own or
+# kept. A listing that fails or names no repo at all, or an unreadable log that may hold a lift,
+# re-blocks nothing, with a WARN.
 # Only rows whose block is still this tool's are looked for, so a seed whose every block was
 # lifted asks the node nothing.
 : > "$tmp/lost-blocks"
@@ -2910,8 +3066,9 @@ reblock_lost() {
   [ "$nlost" -gt 0 ] || return 0
   open_audit
   while IFS= read -r rid; do
-    # Fetched back during the scan, so the next run judges it. A block now would stand for
-    # good, since the undo lifts no block on a repo still in storage.
+    # Fetched back during the scan, so the next run judges it, unless the quarantine still
+    # holds a copy. A block now would stand for good, since the undo lifts no block on a repo
+    # still in storage.
     [ ! -e "$STORAGE/$rid" ] || continue
     if "$RAD" block "rad:$rid" >/dev/null 2>&1; then
       reblocked=$((reblocked + 1))
@@ -3291,8 +3448,10 @@ undo_apply() {
   open_audit
   while IFS=$'\t' read -r rid state why reason size at ver copy; do
     [ "$state" = unblock ] || continue
+    # Not into storage that shows no repo, or a disk unmounted during the scan looks mounted.
     if [ "$copy" = quarantined ] \
-       && { [ -e "$STORAGE/$rid" ] || ! mv -- "$quar/$rid" "$STORAGE/$rid" 2>/dev/null; }; then
+       && { [ -e "$STORAGE/$rid" ] || ! storage_seen \
+              || ! move_repo "$quar/$rid" "$STORAGE/$rid"; }; then
       echo "# WARN could not move rad:$rid back from the quarantine; it stays blocked." >&2
       failed=$((failed + 1)); continue
     fi
@@ -3301,7 +3460,7 @@ undo_apply() {
     if ! "$RAD" unseed "rad:$rid" >/dev/null 2>&1; then
       echo "# WARN could not lift the block on rad:$rid ('$RAD unseed' failed); it stays" \
            "blocked." >&2
-      if [ "$copy" = quarantined ] && ! mv -- "$STORAGE/$rid" "$quar/$rid" 2>/dev/null; then
+      if [ "$copy" = quarantined ] && ! move_repo "$STORAGE/$rid" "$quar/$rid"; then
         echo "# WARN could not move rad:$rid back into the quarantine; it stays blocked in" \
              "$STORAGE/$rid until $RAD unseed rad:$rid is run by hand." >&2
       fi
@@ -3364,8 +3523,8 @@ undo_apply() {
 # names a repo in storage, so other rows go. A repo listed twice takes its name from its own
 # identity document. If that cannot be read, it keeps both rows for rule D, as members agreeing
 # with nothing, and gets no name, since nothing says which is forged.
-find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' > "$tmp/stored" 2>/dev/null \
-  || true
+find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' \
+  > "$tmp/stored" 2>/dev/null || true
 awk -F'\t' 'FILENAME == ARGV[1] { stored[$1] = 1; next } !($1 in stored) { print $1 }' \
   "$tmp/stored" "$tmp/meta" | sort -u > "$tmp/meta-foreign"
 awk -F'\t' 'FILENAME == ARGV[1] { stored[$1] = 1; next } ($1 in stored)' \
@@ -3565,13 +3724,13 @@ fi
 # node, where a repo can vanish or turn unreadable mid-walk and make find or du exit non-zero.
 # Collect those errors and never let one abort the run.
 scanerr="$tmp/scan-errors"; : > "$scanerr"
-nrepos=$(find "$STORAGE" -mindepth 1 -maxdepth 1 -type d 2>>"$scanerr" | wc -l) || true
+nrepos=$(find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' 2>>"$scanerr" | wc -l) || true
 
 progress_start "sizes" "$nrepos" "$tmp/du"
-find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -print0 2>>"$scanerr" \
+find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
   | xargs -0r -P "$JOBS" -n 64 du -sb --apparent-size 2>>"$scanerr" > "$tmp/du" || true
 progress_stop
-find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -printf '%f\t%T@\n' 2>>"$scanerr" \
+find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\t%T@\n' 2>>"$scanerr" \
   > "$tmp/mtimes" || true
 
 # What storage and the quarantine hold on the disk free space is read from, for history.log,
@@ -3624,7 +3783,7 @@ repos_to_read() {                 # $1 = file listing rids the cache already ans
   local rid
   while IFS= read -r rid; do printf '%s/%s\n' "$STORAGE" "$rid"; done \
     < "$1" > "$tmp/cached-paths"
-  find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -print0 2>>"$scanerr" \
+  find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
     | grep -zvxFf "$tmp/cached-paths"
 }
 { printf '#!/usr/bin/env bash\n'; declare -f read_delegates
@@ -3703,7 +3862,7 @@ LIFE
 } > "$tmp/life.sh"
 : > "$tmp/profiles"   # rid, for every repo that has the profile payload or may have it
 progress_start "activity" "$nrepos" "$tmp/lives"
-find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -print0 2>>"$scanerr" \
+find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
   | xargs -0r -P "$JOBS" -n 64 "$BASH_BIN" "$tmp/life.sh" > "$tmp/lives" || true
 progress_stop
 
@@ -5287,7 +5446,15 @@ nblind=0; nfresh=0; nnoage=0
 : > "$tmp/deny-nids-kept"   # listed identities that delegate one of those kept repos
 : > "$tmp/deny-why"         # rid \t why, for every denied repo in the plan
 : > "$tmp/copy-why"         # the $tmp/copies row of every copy in the plan
+# A repo that is in the quarantine too is judged by no rule and no list, since neither copy may
+# go. In the plan, its bytes would count as freed run after run while nothing moves.
+declare -A BOTH=()
+if [ "$CMD" != check-mine ]; then
+  quar_warn_both
+  while IFS= read -r r; do BOTH[$r]=1; done < <(quar_both)
+fi
 while IFS=$'\t' read -r rid sz mt life birth; do
+  [ -z "${BOTH[$rid]:-}" ] || continue
   # The deny list comes first, as it needs nothing the checks below establish: no readable
   # size, no age, no settled fetch. A listed identity condemns only repos it is a DELEGATE of,
   # or anyone could get a repo pruned by commenting on it from a listed identity.
@@ -5524,7 +5691,7 @@ if [ "$DISK_AWARE" = 1 ] && [ "$space_rules" = 1 ]; then
                   'BEGIN { printf "%.0f", r + t * m / 100 }')
   quar_window=0
   if [ "$QUARANTINE" = 1 ] && [ -d "$quar" ]; then
-    quar_window=$(quar_in_window | xargs -r -d '\n' du -sb 2>/dev/null \
+    quar_window=$(quar_purgeable waiting | xargs -r -d '\n' du -sb 2>/dev/null \
                     | awk '{ s += $1 } END { printf "%.0f", s }') || true
   fi
   free_window=$(free_after_purge "$(( ${quar_due:-0} + ${quar_window:-0} ))")
@@ -6066,7 +6233,8 @@ fi
 # only here.
 : > "$tmp/deny-ahead"
 while IFS= read -r id; do
-  [ -d "$STORAGE/$id" ] || grep -qxF "$id" "$tmp/excluded" || printf 'rad:%s\n' "$id"
+  { [ -d "$STORAGE/$id" ] && [ -z "${BOTH[$id]:-}" ]; } \
+    || grep -qxF "$id" "$tmp/excluded" || printf 'rad:%s\n' "$id"
 done < "$tmp/deny-rids" >> "$tmp/deny-ahead"
 grep -vxF -f "$tmp/deny-nids-kept" "$tmp/deny-nids" >> "$tmp/deny-ahead" || true
 if [ -s "$tmp/deny-ahead" ]; then
@@ -6342,8 +6510,10 @@ block_failed=0
 deny_block_ahead() {
   local id said nblocked=0
   while IFS= read -r id; do
-    [ -d "$STORAGE/$id" ] && continue
-    grep -qxF "$id" "$tmp/excluded" && continue
+    # The plan blocks what it prunes, but never holds a repo that is in the quarantine too.
+    [ -d "$STORAGE/$id" ] && [ -z "${BOTH[$id]:-}" ] && continue
+    # Kept, even if only since the scan. A keep file that cannot be read any more keeps them all.
+    grep -qxF "$id" "$tmp/excluded" <(keep_ids || echo "$id") && continue
     said=$("$RAD" block "rad:$id" 2>"$tmp/block-err") \
       || { echo "# WARN could not block denied repo rad:$id: $(head -1 "$tmp/block-err")" >&2
            block_failed=$((block_failed+1)); continue; }
@@ -6753,6 +6923,12 @@ mark_prune_failed() {
     || progress_warn "#   WARN could not record in $audit that $1 was not removed, so a" \
                      "later run will read its block as somebody else's"
 }
+# A repo that left storage may have left something hidden behind, which clear_hidden reported.
+warn_leftover() {
+  local line
+  while IFS= read -r line; do progress_warn "$line"; done \
+    < <(grep '^# WARN' "$tmp/prune-err" 2>/dev/null)
+}
 deleted=0
 undated=0
 # One line per repo really gone from storage, for the ticker. Counting attempts would show a
@@ -6787,11 +6963,10 @@ while IFS=$'\t' read -r rid _; do
   case "$d" in
     "$STORAGE"/z*)
       if [ "$QUARANTINE" = 1 ]; then
-        # A repo pruned twice would fail to move onto its own older copy, so that copy goes
-        # first, but only while the repo is still in storage, or that copy is the only one.
-        if [ -d "$d" ]; then rm -rf -- "${quar:?}/$rid" 2>/dev/null; fi
-        if mv -- "$d" "$quar/$rid" 2>"$tmp/prune-err"; then
+        # Fails if a copy got into the quarantine since the scan, and leaves both.
+        if move_repo "$d" "$quar/$rid" "@$now" 2>"$tmp/prune-err" && [ ! -e "$d" ]; then
           deleted=$((deleted+1))
+          warn_leftover
           printf '%s\n' "$rid" >> "$tmp/pruned" || ticks_ok=0
           # The purge measures the window by directory mtime and mv keeps the old one, so
           # the copy is dated to this run's start: the run QUARANTINE_DAYS later then finds
@@ -6799,7 +6974,7 @@ while IFS=$'\t' read -r rid _; do
           # rules B and C pick repos untouched for 90 to 730 days by ref dates, so this loop
           # cannot tell. The repo has left storage either way, so this is a shortened undo,
           # not a failed prune.
-          touch -d "@$now" "$quar/$rid" 2>/dev/null \
+          touch -c -d "@$now" "$quar/$rid" 2>/dev/null \
             || { undated=$((undated+1))
                  progress_warn "#   WARN $rid kept its own date in quarantine, so its window" \
                                "runs from that date and may already have passed"; }
@@ -6810,8 +6985,10 @@ while IFS=$'\t' read -r rid _; do
           mark_prune_failed "$rid"
         fi
       else
-        if rm -rf -- "$d" 2>"$tmp/prune-err"; then
+        drop_repo "$d" 2>"$tmp/prune-err" || true
+        if [ ! -e "$d" ]; then
           deleted=$((deleted+1))
+          warn_leftover
           printf '%s\n' "$rid" >> "$tmp/pruned" || ticks_ok=0
         else
           err=$(head -1 "$tmp/prune-err" 2>/dev/null) || true
