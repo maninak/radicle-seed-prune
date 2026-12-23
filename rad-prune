@@ -1278,13 +1278,17 @@ colour_comment() {
 
 # Passes input through colour_line a line at a time. A line still open after 0.1s (a prompt,
 # the live bar) goes out as is, so nothing waits on a newline that comes after the answer.
+# A run without --apply or --block-peers, and with no terminal, reads untimed, because a process
+# a busy machine pauses in the middle of a line can lose a character to the timer, such as the
+# newline.
 colourise() {
-  local line rc
+  local line rc timer=(-t 0.1)
+  [ "$stdout_tty$stderr_tty$APPLY$BLOCK_PEERS" != 0000 ] || timer=()
   # Ctrl-C reaches every process on the terminal. Ignoring it lets the last lines through.
   trap '' INT
   while :; do
     line=""; rc=0
-    IFS= read -r -t 0.1 line || rc=$?
+    IFS= read -r ${timer[@]+"${timer[@]}"} line || rc=$?
     if [ "$rc" = 0 ]; then
       colour_line "$line"
     elif [ "$rc" -gt 128 ]; then
