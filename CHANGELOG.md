@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Small profiles are no longer pruned for a junk name, their age or their picture** ([details](./README.md#rules)). A profile is a repo whose identity document has the payload `dev.radicle.actor`, which holds a user's name and picture. The junk-name (A), stale (C) and media (F) rules skip one of up to 50 MiB on disk, the media rule (F) only while it holds at most 4 MiB of its delegates' media, and the spam-batch rule (D) skips one whose name is only digits or hex. A run prints how many were skipped.
+
 ## [0.10.1] - 2026-12-19
 
 ### Fixed

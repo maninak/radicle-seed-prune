@@ -41,6 +41,12 @@
 #     - pardoned            (UNDO_PARDON: a repo known to be wrongly pruned as media, spared
 #                            rule F alone until the release named beside it)
 #
+#   Profiles: a repo whose identity document has the payload dev.radicle.actor holds a user's
+#   name and picture, and may stay in use for years without a change. While it takes at most
+#   PROFILE_MAX_MB on disk, rules A and C skip it, and rule F skips it if its delegates' refs
+#   hold at most PROFILE_MEDIA_MAX_MB of media. Rule D skips it if its name is only digits or
+#   hex. Rules B and H and the deny list judge it like any repo.
+#
 #   Denied (pruned and blocked on sight, before any rule; pinned, private, own and kept
 #   still win, the other exclusions do not):
 #     - a repo id in AUDIT_DIR/deny.txt, blocked ahead of time when it is not in storage yet
@@ -348,6 +354,13 @@ IMPORT_SPARE_DAYS=14                             # rule A word branch: days befo
 # "my-old-thesis" is a guess.
 JUNK_ID_MIN_SEEDS="${JUNK_ID_MIN_SEEDS:-0}"      # rule A id branch: 0 may prune the last copy
 FRESH_GUARD_DAYS="${FRESH_GUARD_DAYS:-2}"        # never delete a dir touched this recently
+# MiB of its delegates' media up to which rule F skips a profile. Grove shows a picture of at
+# most 1 MiB. Anybody can publish the payload, so this bounds the media a fake one can shield.
+PROFILE_MEDIA_MAX_MB=4
+# MiB on disk up to which rules A, C, D and F skip a profile. Any peer can push into one, and no
+# rule can remove only that peer's part, so a bloated profile is judged like any repo whoever
+# bloated it. Real profiles take under 3 MiB.
+PROFILE_MAX_MB=50
 
 SPAM_MIN_BATCH="${SPAM_MIN_BATCH:-5}"            # repos on one name skeleton to be a batch
 SPAM_DESC_AGREE_PCT="${SPAM_DESC_AGREE_PCT:-80}" # % of a batch on ONE description skeleton
@@ -3610,7 +3623,8 @@ repos_to_read() {                 # $1 = file listing rids the cache already ans
     | grep -zvxFf "$tmp/cached-paths"
 }
 { printf '#!/usr/bin/env bash\n'; declare -f read_delegates
-  printf 'our_nid=%q\n' "$OUR_NID"; printf 'now=%s\n' "$now"; cat <<'LIFE'
+  printf 'our_nid=%q\n' "$OUR_NID"; printf 'now=%s\n' "$now"
+  printf 'profiles=%q\n' "$tmp/profiles"; cat <<'LIFE'
 # The ref listing goes to a file, since one real repo has 152k refs. It is read for the dates
 # and signed refs, and again for the run cache fingerprint.
 t=$(mktemp) || exit 1
@@ -3661,6 +3675,20 @@ for d; do
   elif [[ $iddoc == *private* || $iddoc == *\\* ]] \
        && jq -e '.visibility.type == "private"' <<<"$iddoc" >/dev/null 2>&1; then vis=private
   fi
+  # A profile has the payload key dev.radicle.actor. The text alone may sit in a description, so
+  # jq looks for the key and exits 1 when it is absent. When jq fails otherwise, or the document
+  # is there but does not read, the repo counts as a profile, because a wrong no can delete one.
+  # printf feeds jq, because a here-string needs disk space and exits 1 too when there is none.
+  is_profile=no
+  if [ -z "$iddoc" ]; then
+    grep -q ' refs/rad/id$' "$t" && is_profile=yes
+  elif [[ $iddoc == *'"dev.radicle.actor"'* ]]; then
+    printf '%s' "$iddoc" | jq -e '.payload["dev.radicle.actor"] != null' >/dev/null 2>&1
+    [ $? = 1 ] || is_profile=yes
+  fi
+  # A mark that cannot be written stops this worker before the repo's row below, so the repo has
+  # no known age and is left alone.
+  if [ "$is_profile" = yes ]; then printf '%s\n' "${d##*/}" >> "$profiles" || exit 1; fi
   # The delegates go last: they may be empty, and `read` with a tab IFS folds an empty field
   # into the next one.
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${d##*/}" "${birth:-0}" "${last:-0}" "$refhash" \
@@ -3668,6 +3696,7 @@ for d; do
 done
 LIFE
 } > "$tmp/life.sh"
+: > "$tmp/profiles"   # rid, for every repo that has the profile payload or may have it
 progress_start "activity" "$nrepos" "$tmp/lives"
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -print0 2>>"$scanerr" \
   | xargs -0r -P "$JOBS" -n 64 "$BASH_BIN" "$tmp/life.sh" > "$tmp/lives" || true
@@ -4591,7 +4620,7 @@ fi
 
 declare -A SIZE MTIME LIFE BIRTH NAME SEEDS EXCL SCANFAIL SPAM MEDIA SHARED \
            FIRSTSEEN MEDIABYTES DELEGATES SIGNERS DENY_RID DENY_NID COPY COPYHELD COPYPCT COPYROW \
-           MALWARE_OP
+           MALWARE_OP PROFILE
 while IFS=$'\t' read -r sz path; do SIZE[${path##*/}]=$sz; done < "$tmp/du"
 while IFS=$'\t' read -r rid mt;   do MTIME[$rid]=${mt%.*}; done < "$tmp/mtimes"
 # Anything not a plain number becomes 0, which the classify loop reads as "age unknown" and
@@ -4623,6 +4652,7 @@ if [ "$CMD" != check-mine ] && [ -s "$tmp/unlisted" ]; then
   cut -f1 "$tmp/unlisted" | sort -u - "$tmp/excluded" > "$tmp/excluded.new"
   mv "$tmp/excluded.new" "$tmp/excluded"
 fi
+while read -r r; do PROFILE[$r]=1; done < "$tmp/profiles"
 while read -r r; do DENY_RID[$r]=1; done < "$tmp/deny-rids"
 while read -r r; do DENY_NID[$r]=1; done < "$tmp/deny-nids"
 # Non-zero means the worker's filter let something through, and those repos escape every age
@@ -5224,6 +5254,25 @@ if [ "$nmalware_undated" -gt 0 ]; then
     && echo "#   ...and $((nmalware_undated - top_evidence)) more (PLAN_FULL=1 lists them)" >&2
 fi
 
+# The profile exception, asked last in a rule's condition, so it is reached only for a repo that
+# matches the rule. Both read $rid and $sz, succeed when the rule may prune the repo, and
+# otherwise note that the exception held it back.
+profile_max=$(( PROFILE_MAX_MB * 1048576 ))
+not_profile() {
+  [ -n "${PROFILE[$rid]:-}" ] || return 0
+  [ "${sz:-0}" -gt "$profile_max" ] && return 0
+  profile_skipped=1
+  return 1
+}
+# For rule F. MEDIABYTES counts only what the repo's delegates pushed or signed.
+# Known limit: an op's signature does not name its repo, so attachments a delegate signed in
+# another repo count here too once a peer copies them into an issue the delegate replies to.
+profile_media_max=$(( PROFILE_MEDIA_MAX_MB * 1048576 ))
+not_picture_profile() {
+  [ "${MEDIABYTES[$rid]:-0}" -gt "$profile_media_max" ] || not_profile
+}
+: > "$tmp/profiles-kept"   # rid \t name, for every repo the profile exception kept
+
 # ---------- classify (map lookups + native bash regex; git only for rule A's import spare)
 : > "$tmp/plan"   # rid \t size \t seeds \t life \t reason \t name \t age_from \t near
 : > "$tmp/check-judged"
@@ -5342,27 +5391,33 @@ while IFS=$'\t' read -r rid sz mt life birth; do
   # is then dropped, hiding it from the rules still running.
   age_from=$life
   near=""
+  profile_skipped=0
   # The map is filled only under MALWARE_PRUNE=1.
   if   rule_on H && [ -n "${MALWARE_OP[$rid]:-}" ]; then
     reason="malware-op"
+  # The client gives every profile one description and the user's alias as its name, so unrelated
+  # users called 1337, 42 and ada1815 would look like one batch.
   elif rule_on D && [ -n "${SPAM[$rid]:-}" ] && [ "$origin" != 0 ] \
-       && [ "$origin" -lt "$spam_cut" ] && [ "$seeds" -ge "$SPAM_MIN_SEEDS" ]; then
+       && [ "$origin" -lt "$spam_cut" ] && [ "$seeds" -ge "$SPAM_MIN_SEEDS" ] \
+       && { [[ ! $lname =~ ^[0-9a-f]+$ ]] || not_profile; }; then
     reason="spam-batch"; age_from=$origin
     near_age "$origin" "$spam_cut"; near_min "$seeds" "$SPAM_MIN_SEEDS" seeds
   # A pardon (UNDO_PARDON) undoes a wrong media verdict, so it spares the repo rule F only.
   # Under pressure B and C weigh it like any other. Revisit when an entry targets another rule.
   elif rule_on F && [ -n "${MEDIA[$rid]:-}" ] && [ -z "${PARDON[$rid]:-}" ] \
        && [ "$origin" != 0 ] \
-       && [ "$origin" -lt "$media_cut" ] && [ "$seeds" -ge "$MEDIA_MIN_SEEDS" ]; then
+       && [ "$origin" -lt "$media_cut" ] && [ "$seeds" -ge "$MEDIA_MIN_SEEDS" ] \
+       && not_picture_profile; then
     reason=${MEDIA[$rid]}; age_from=$origin
     near_age "$origin" "$media_cut"; near_min "$seeds" "$MEDIA_MIN_SEEDS" seeds
     near_min "${MEDIABYTES[$rid]}" "$MEDIA_MIN_BYTES" media
   elif rule_on A && [ "$is_junkid" = 1 ] && [ "$life" -lt "$junk_cut" ] \
-       && [ "$seeds" -ge "$JUNK_ID_MIN_SEEDS" ]; then
+       && [ "$seeds" -ge "$JUNK_ID_MIN_SEEDS" ] && not_profile; then
     reason="junk-id"
     near_age "$life" "$junk_cut"; near_min "$seeds" "$JUNK_ID_MIN_SEEDS" seeds
   elif rule_on A && [ "$is_junk" = 1 ] && [ "$life" -lt "$junk_cut" ] \
-       && [ "$seeds" -ge "$JUNK_MIN_SEEDS" ] && [ "$is_import" = 0 ]; then
+       && [ "$seeds" -ge "$JUNK_MIN_SEEDS" ] && [ "$is_import" = 0 ] \
+       && not_profile; then
     reason="junk-name"
     near_age "$life" "$junk_cut"; near_min "$seeds" "$JUNK_MIN_SEEDS" seeds
     near_max "${gap:-0}" "$import_cut" import
@@ -5374,7 +5429,7 @@ while IFS=$'\t' read -r rid sz mt life birth; do
     if [ "$abscut" -gt "$relcut" ]; then near_min "$sz" "$abscut" size
     else                                 near_min "$sz" "$relcut" size; fi
   elif rule_on C && [ "$space_rules" = 1 ] && [ "$life" -lt "$stale_cut" ] \
-       && [ "$seeds" -ge "$eff_seeds" ]; then
+       && [ "$seeds" -ge "$eff_seeds" ] && not_profile; then
     reason="stale"
     near_age "$life" "$stale_cut"; near_min "$seeds" "$eff_seeds" seeds
   fi
@@ -5388,6 +5443,9 @@ while IFS=$'\t' read -r rid sz mt life birth; do
   # Listed only when no other rule matched the repo, so the list can say it was kept.
   if [ -z "$reason" ] && [ "$is_import" = 1 ]; then
     printf '%s\t%s\n' "$rid" "$name" >> "$tmp/imports"
+  fi
+  if [ -z "$reason" ] && [ "$profile_skipped" = 1 ]; then
+    printf '%s\t%s\n' "$rid" "$name" >> "$tmp/profiles-kept"
   fi
   [ -z "$reason" ] && continue
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -5936,6 +5994,20 @@ if [ "$nimports" -gt 0 ]; then
   head -n "$top_evidence" "$tmp/imports" | awk -F'\t' '{printf "#        %-34s %s\n", $1, $2}'
   [ "$nimports" -gt "$top_evidence" ] \
     && echo "#        ...and $((nimports - top_evidence)) more (PLAN_FULL=1 lists them)"
+fi
+# Anybody can publish the profile payload, so a wave of fake profiles has to show here.
+nprofiles=$(wc -l < "$tmp/profiles")
+nprofiles_kept=$(wc -l < "$tmp/profiles-kept")
+if [ "$nprofiles" -gt 0 ]; then
+  echo
+  header_line profiles "$(count "$nprofiles" "repo has" "repos have") the profile payload" \
+                       "or an identity document that could not be read. The junk-name (A)," \
+                       "stale (C), spam-batch (D) and media (F) rules matched" \
+                       "$nprofiles_kept of them and skipped them."
+  head -n "$top_evidence" "$tmp/profiles-kept" \
+    | awk -F'\t' '{printf "#        %-34s %s\n", $1, $2}'
+  [ "$nprofiles_kept" -gt "$top_evidence" ] \
+    && echo "#        ...and $((nprofiles_kept - top_evidence)) more (PLAN_FULL=1 lists them)"
 fi
 # What each copy holds and where its files came from, which the plan row cannot say.
 ncopies=$(wc -l < "$tmp/copy-why")

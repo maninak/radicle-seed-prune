@@ -714,6 +714,22 @@ redescribe(){   # $1 = rid, $2 = its new description
   git -C "$w" push -q --force "$d" master:refs/rad/id
   rm -rf "$w"
 }
+# Gives $1 a later identity revision, its document edited by the jq filter $2 and its commit
+# dated $3 days ago (default: the document's own date).
+edit_document(){
+  local d="$STORAGE/$1" w ts; w=$(mktemp -d -p "$ROOT")
+  ts=$(GIT_DIR="$d" git log -1 --format=%ct refs/rad/id)
+  [ -z "${3:-}" ] || ts=$(date -u -d "$3 days ago" +%s)
+  git -C "$w" init -q -b master
+  git -C "$w" fetch -q "$d" refs/rad/id && git -C "$w" reset -q --hard FETCH_HEAD
+  jq -c "$2" "$w/embeds/radicle.json" > "$w/doc" && mv "$w/doc" "$w/embeds/radicle.json"
+  GIT_COMMITTER_DATE="@$ts +0000" git -C "$w" -c user.email=a@b -c user.name=a \
+    commit -qam 'edit' --allow-empty --date="@$ts +0000"
+  git -C "$w" push -q --force "$d" master:refs/rad/id
+  rm -rf "$w"; touch -d "10 days ago" "$d"
+}
+# The jq filter that makes a repo a profile.
+ADD_PROFILE='.payload["dev.radicle.actor"] = {"version":1}'
 # Repos the stale rule (C) pruned a second time, each given as rid:bytes, and blocked. A
 # delegate announced new refs for each since, so a push lift is due. Writes the two logs (a
 # lift, then the second prune naming the delegate) and the announcements; needs sqlite3.
@@ -1293,6 +1309,102 @@ plan_tie=$(run)
 { ! has "$plan_tie" "zbatch3" && grep -qE "^zbatch1 .*media-batch" <<<"$plan_tie"; } \
   && ok "in a first-seen tie the repo stored first keeps the clip, whatever its id" \
   || no "a first-seen tie went to the repo whose id sorts first"
+build_fixture; assert_isolated
+
+# --- the profile exception --- A profile is a picture and a short profile.json, the shape of a
+# media dump, so rules A, C and F skip a small repo whose document holds the profile payload.
+# Every other rule and the deny list still prune one. The media repos are 10 days old, judged
+# at the default media floor. zmediazero is a profile no other node seeds, and zmediaone is the
+# same without the payload. zmediamd holds over 4 MiB of its own delegate's
+# media. zmediabin only names the payload in its description. zridin25's
+# document cannot be read.
+sed -i 's/^\(zmediaone\t[^\t]*\t\)2/\10/' "$RSP_MANIFEST"
+for r in zmediaone zmediazero zmediabin zmediapng; do
+  e_tree "$r" 10 master "picture.png:300000" "profile.json:200"
+done
+e_tree zmediamd 10 master "picture.png:4300000" "profile.json:200"
+edit_document zmediaone . 10
+edit_document zmediazero "$ADD_PROFILE" 10
+edit_document zmediabin '.payload["xyz.radicle.project"].description = "dev.radicle.actor"' 10
+edit_document zmediapng "$ADD_PROFILE" 10
+edit_document zmediamd "$ADD_PROFILE" 10
+for r in zjunk1 zhexid23 ztwoyr3 zbig2 zspam2 zbar8; do edit_document "$r" "$ADD_PROFILE"; done
+unread=$(GIT_DIR="$STORAGE/zridin25" git rev-parse refs/rad/id:embeds/radicle.json)
+rm -f "$STORAGE/zridin25/objects/${unread:0:2}/${unread:2}"
+touch -d "10 days ago" "$STORAGE/zridin25"
+echo rad:zbar8 > "$AUDIT_DIR/deny.txt"
+plan=$(env -u MEDIA_MIN_BYTES "$SCRIPT" 2>&1)
+{ grep -qE '^zmediaone .* media-dump ' <<<"$plan" && ! has "$plan" zmediazero; } \
+  && ok "a profile with an ordinary photo is kept, and the same repo without the payload is not" \
+  || no "the media rule planned a profile, or spared a repo that is none"
+grep -qE '^zmediabin .* media-dump ' <<<"$plan" \
+  && ok "naming the profile payload in a description makes no profile" \
+  || no "a description that names the profile payload spared a dump"
+grep -qE '^zmediamd .* media-dump ' <<<"$plan" \
+  && ok "a profile with over PROFILE_MEDIA_MAX_MB of its delegates' media is judged like any repo" \
+  || no "the profile exception shielded over 4 MiB of media"
+{ ! has "$plan" zjunk1 && ! has "$plan" ztwoyr3 \
+  && grep -qE '^zspaced26 .* stale ' <<<"$plan"; } \
+  && ok "the junk-name (A) and stale (C) rules skip a profile" \
+  || no "a profile was planned for its name or its age"
+! has "$plan" zridin25 \
+  && ok "a repo whose identity document cannot be read is not pruned as if it held no profile" \
+  || no "an unreadable identity document left a possible profile to the stale rule"
+{ grep -qE '^zbig2 .* size-outlier ' <<<"$plan" && grep -qE '^zspam2 .* spam-batch ' <<<"$plan" \
+  && grep -qE '^zbar8 .* denied ' <<<"$plan"; } \
+  && ok "the size (B) and spam-batch (D) rules and the deny list still prune a profile" \
+  || no "the profile exception reached the size or spam-batch rule, or the deny list"
+{ grep -qE '^# profiles +10 repos have the profile payload or an .* matched 6 of them ' <<<"$plan" \
+  && [ "$(grep -cE '^#        (zmediazero|zmediapng|zjunk1|zhexid23|ztwoyr3|zridin25) ' <<<"$plan")" = 6 ]; } \
+  && ok "the run counts the profiles and names the ones the exception kept" \
+  || no "the run hid how many repos the profile exception kept: $(grep '^# profiles' <<<"$plan")"
+# Any peer can push into a profile repo, which costs it the exception only over PROFILE_MAX_MB.
+# The size rule (B) judges every repo's size, so it is left out here.
+for r in zmediapng zhexid23; do
+  e_tree "$r" 300 "refs/namespaces/$STRANGER_NID/refs/heads/x" "filler.png:17825792"
+done
+plan=$(env -u MEDIA_MIN_BYTES RULES=AF "$SCRIPT" 2>&1)
+{ ! has "$plan" zmediapng && grep -q '^#        zmediapng ' <<<"$plan"; } \
+  && ok "another peer's 17 MiB push does not leave a profile to the media rule (F)" \
+  || no "a 17 MiB push by another peer got a profile planned as media"
+{ ! has "$plan" zhexid23 && grep -q '^#        zhexid23 ' <<<"$plan"; } \
+  && ok "another peer's 17 MiB push does not leave a profile to the junk-name rule (A)" \
+  || no "a 17 MiB push by another peer got a profile planned for its hex name"
+for r in ztwoyr3 zhexid23 zmediapng; do
+  head -c 53477376 /dev/urandom > "$STORAGE/$r/filler"
+  touch -d "10 days ago" "$STORAGE/$r"
+done
+plan=$(env -u MEDIA_MIN_BYTES RULES=ACF "$SCRIPT" 2>&1)
+{ grep -qE '^ztwoyr3 .* stale ' <<<"$plan" && grep -qE '^zhexid23 .* junk-id ' <<<"$plan" \
+  && grep -qE '^zmediapng .* media-dump ' <<<"$plan" && ! has "$plan" zjunk1; } \
+  && ok "a profile over PROFILE_MAX_MB is judged like any repo, and a small one is still kept" \
+  || no "a bloated profile was kept for good, or a small one was planned"
+rm -f "$STORAGE"/{ztwoyr3,zhexid23,zmediapng}/filler
+# Unrelated users with digit or hex aliases share the client's description, so rule D sees a batch.
+# The fixture's own hex names carry another description and would break the batch, so they go.
+sed -i 's/^\(zhexid23\|zdigit24\|zhexzero27\)\t[^\t]*/\1\tplainproj/' "$RSP_MANIFEST"
+for r in zfarm1:1337 zfarm2:42 zfarm3:007 zcode4:2600 zcode6:ada1815; do
+  sed -i "s/^${r%%:*}\t[^\t]*\t\(.*\)\t[^\t]*$/${r%%:*}\t${r#*:}\t\1\tActor repository/" "$RSP_MANIFEST"
+done
+plan=$(RULES=D "$SCRIPT" 2>&1)
+n=$(grep -cE '^(zfarm[123]|zcode[46]) .* spam-batch ' <<<"$plan")
+for r in zfarm1 zfarm2 zfarm3 zcode4 zcode6; do edit_document "$r" "$ADD_PROFILE"; done
+plan=$(RULES=D "$SCRIPT" 2>&1)
+{ [ "$n" = 5 ] && [ "$(grep -cE '^(zfarm[123]|zcode[46]) .* spam-batch ' <<<"$plan")" = 0 ] \
+  && [ "$(grep -cE '^#        (zfarm[123]|zcode[46]) ' <<<"$plan")" = 5 ] \
+  && grep -qE 'spam-batch \(D\).* matched 5 of them ' <<<"$plan"; } \
+  && ok "profiles named only with digits or hex are no spam batch, and the same repos without the payload are" \
+  || no "the spam-batch rule planned unrelated profiles ($n of 5 planned without the payload)"
+# A jq that dies on the payload question leaves it open, and the repo is kept.
+mkdir -p "$ROOT/nojq"
+printf '#!/bin/sh\ncase "$*" in *dev.radicle.actor*) exit 5 ;; esac\nexec %s "$@"\n' \
+  "$(command -v jq)" > "$ROOT/nojq/jq"
+chmod +x "$ROOT/nojq/jq"
+plan=$(env -u MEDIA_MIN_BYTES RULES=F PATH="$ROOT/nojq:$PATH" "$SCRIPT" 2>&1)
+{ ! has "$plan" zmediazero && grep -qE '^zmediaone .* media-dump ' <<<"$plan"; } \
+  && ok "a payload check that fails does not leave a profile to the media rule" \
+  || no "a failed payload read pruned a profile"
+
 build_fixture; assert_isolated
 
 # --- plan folding --- A corpus verdict folds to one line once its group is big; a verdict
@@ -3120,6 +3232,13 @@ want=$(printf '%s %s\n' "$CODE4" malware-op "$CODE6" malware-op zcode7 malware-o
   && grep -q 'WARN 1 repo(s) hold a strong malware word' <<<"$out"; } \
   && ok "MALWARE_PRUNE=1 plans an operation's repos and only reports single repos" \
   || no "MALWARE_PRUNE=1 planned the wrong repos (rc=$rc): $(plan_h)"
+# A profile payload buys an operation's repo nothing.
+edit_document zcode7 "$ADD_PROFILE"
+out=$(MALWARE_PRUNE=1 "$SCRIPT" 2>&1)
+{ [ "$(plan_h)" = "$want" ] && grep -q '^# profiles 1 repo has ' <<<"$out"; } \
+  && ok "a profile payload does not spare a repo of an identity the malware rule (H) named" \
+  || no "a profile payload changed what the malware rule (H) plans: $(plan_h)"
+set_delegate zcode7 "$OPS"
 # The deny list blocks identities and vouches for none, so a listed co-delegate who signed refs
 # in an operation's repo does not spare the operation's identity a block.
 DENIED=$(new_key)

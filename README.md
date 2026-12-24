@@ -188,6 +188,8 @@ List only the pruned repo's own files, since a row counts against every repo who
 
 The size (B) and stale (C) rules prune only under [disk pressure](#disk-pressure), and the run's output header marks them `idle` until then. Leaving a rule out of `RULES` does not spare the repos it would have matched, since another rule can still prune them. For example, the stale rule (C) can prune an old media dump while the media rule (F) is off.
 
+The junk-name (A), stale (C) and media (F) rules skip a **profile** of up to 50 MiB on disk: a repo whose identity document has the payload `dev.radicle.actor`, which holds a user's name and picture and can stay in use for years without a change. A bigger one is judged like any repo, whoever pushed the data. The media rule (F) skips a profile only up to 4 MiB of media, counting what its delegates pushed or signed. The spam-batch rule (D) skips one whose name is only digits or hex, because profiles share one description and such names all look alike. The size (B) and malware (H) rules and the deny list judge every profile like any repo. A run prints how many repos have the payload or an identity document that could not be read, and how many of them those rules matched and skipped. Under disk pressure, the size (B) and stale (C) rules prune other repos for the space a skipped profile holds.
+
 A rule that prunes asks for **something about the repo**, and most also ask that it is old enough *and* that enough other nodes still hold it. Defaults shown.
 
 | Rule               | The repo looks like                                                                                    | Minimum age               | Other seeds              |
