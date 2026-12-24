@@ -24,6 +24,7 @@ All notable changes to this project are documented here. The format is based on 
 - **`quarantine restore`, `delete` and `purge` exit 1 when they could not do all they were asked.** They used to exit 0. `--apply` also exits 1 when it could not delete a quarantined repo that was due, and `quarantine purge` exits 5 when it cannot read `keep.txt`. Running `restore` again now finishes one that failed after the repo was back in storage. For a repo both in storage and in the quarantine, `restore` changes nothing and says to keep both, because a restore cut short by 0.10.1 or older can leave half a repo in storage.
 - **The README's command that brings back a whole run's repos leaves out denied repos and those blocked before that run.** It used to unblock and seed them too.
 - **Issues, patches and repos written by Radicle 1.11 are read correctly.** Their text did not count for the media rule (F), so a real repo with much media could be pruned as a dump. The malware rule (H) could not tell who created such a repo, so it can now name identities it used to miss.
+- **The parasite-peer rule (G) no longer risks naming a delegate** when repos are read in parallel. A long result could be cut by another repo's, which could lose the line that clears the delegate, and `--block-peers` could then block it. It also names nobody in a run that could not read some repo's delegates, for example because a process was killed. The repo dates and delegates, the search for copies of denied files and the list of unreadable repos had the same fault.
 
 ## [0.10.1] - 2026-12-19
 

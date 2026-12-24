@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Test double for `git` and `awk` under the parasite-peer rule (G): makes one worker write its
+# rows in halves and another write a delegate row in between. The awk printing $RSP_CUT_NID's
+# rows for zpara1 is fed all its input, then held short of its end until zparaown's worker has
+# written its delegate row. So whatever awk still buffers comes out after that row.
+# RSP_CUT_ALWAYS=1 holds back all past byte 4000, however awk writes. As `mktemp`, it fails for
+# zparaown's worker, which then dies before it reads a repo. RSP_CUT_DEAD=1 kills the git that
+# reads zparaown's delegates instead.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd); name=${0##*/}
+rest=""
+IFS=: read -ra dirs <<<"$PATH"
+for dir in "${dirs[@]}"; do [ "$dir" -ef "$here" ] || rest="$rest${rest:+:}$dir"; done
+real=$(PATH="$rest" command -v "$name")
+await() { local i; for ((i=0; i<200; i++)); do [ -e "$RSP_CUT_DIR/$1" ] && return; sleep 0.1; done; }
+if [ "$name" = awk ]; then
+  case " $* " in
+    *" nid=$RSP_CUT_NID "*" rid=zpara1 "*)
+      sleep 2   # zpara2 and zpara3 write their rows meanwhile
+      if [ "${RSP_CUT_ALWAYS:-0}" = 1 ]; then
+        "$real" "$@" | { head -c 4000; : > "$RSP_CUT_DIR/half"; await between; cat; }
+      else
+        # The second is for awk to read what cat passed on.
+        { cat; sleep 1; : > "$RSP_CUT_DIR/half"; await between; } | "$real" "$@"
+      fi
+      exit ;;
+  esac
+elif [ "$name" = mktemp ]; then
+  [[ $(ps -o args= -p "$PPID") != */peer.sh*/zparaown* ]] || exit 1
+elif [[ ${GIT_DIR:-} == */zparaown && $(ps -o args= -p "$PPID") == */peer.sh* ]]; then
+  case "$*" in
+    "cat-file blob refs/rad/id"*) [ "${RSP_CUT_DEAD:-0}" = 0 ] || exit 137; await half ;;
+    "for-each-ref --count"*)      : > "$RSP_CUT_DIR/between" ;;
+  esac
+fi
+exec "$real" "$@"

@@ -1618,6 +1618,43 @@ grep -q "REVIEW 1 parasite peer the" <<<"$gplan" && grep -q "$PARA" <<<"$gplan" 
 { ! has "$gplan" "zpara1" && ! has "$gplan" "zpara2" && ! has "$gplan" "zpara3"; } \
   && ok "rule G puts no repo in the plan; the peer is the finding" \
   || no "rule G pruned a repo somebody else pushed into"
+
+# The workers write to one file at the same time. The delegate's rows for zpara1 fill
+# several blocks, also of what mawk reads before it prints, and the row that clears it is
+# written by zparaown's worker in the middle of them. Only the rule's own repos stay, a worker
+# each, or a third repo's row could come in between instead.
+mkdir "$ROOT/aside"
+for d in "$STORAGE"/*; do case ${d##*/} in zpara*) ;; *) mv "$d" "$ROOT/aside/" ;; esac; done
+clips=(); for i in {1..200}; do clips+=("c$i.mp4:20:mp4"); done
+e_tree zpara1 60 "refs/namespaces/$CONTRIB/refs/cobs/xyz.radicle.issue/bbb" \
+       "clip.mp4:40000:same" "${clips[@]}"
+cutrow="$ROOT/cut-row"; mkdir -p "$cutrow"
+cp "$HERE/cut-row-shim" "$cutrow/awk"; cp "$HERE/cut-row-shim" "$cutrow/git"
+chmod +x "$cutrow"/*
+# CACHE_DIR is this block's own, so each run reads every repo.
+cutrun(){ rm -f "$cutrow/half" "$cutrow/between"
+          PATH="$cutrow:$PATH" RSP_CUT_DIR="$cutrow" RSP_CUT_NID="$CONTRIB" RULES=G JOBS=4 \
+            CACHE_DIR="$cutrow/$1" "$SCRIPT" 2>&1; }
+gplan=$(cutrun cache-1)
+{ [ -e "$cutrow/between" ] && grep -q "$PARA" <<<"$gplan" && ! grep -q "$CONTRIB" <<<"$gplan" \
+    && ! grep -q 'names no peer this run' <<<"$gplan"; } \
+  && ok "a delegate row written while another worker writes a long result stays whole" \
+  || no "two workers' rows ran into each other under rule G"
+gplan=$(RSP_CUT_ALWAYS=1 cutrun cache-2)
+{ [ -e "$cutrow/between" ] && grep -q 'names no peer this run: a row is not whole' <<<"$gplan" \
+    && ! grep -q '^# REVIEW .* parasite' <<<"$gplan" && [ -e "$cutrow/cache-2/keys-peer" ] \
+    && [ ! -s "$cutrow/cache-2/keys-peer" ]; } \
+  && ok "a row cut in half makes rule G name nobody and save no answer" \
+  || no "rule G judged peers on a row cut in half, or saved it for the next run"
+rm "$cutrow/awk" "$cutrow/git"; cp "$HERE/cut-row-shim" "$cutrow/mktemp"
+dead=$(cutrun cache-3)
+rm "$cutrow/mktemp"; cp "$HERE/cut-row-shim" "$cutrow/git"
+gplan=$(RSP_CUT_DEAD=1 cutrun cache-4)
+unread='names no peer this run: no delegates read for some repo, such as zparaown'
+{ grep -q "$unread" <<<"$dead" && grep -q "$unread" <<<"$gplan" \
+    && ! grep -q '^# REVIEW .* parasite' <<<"$dead$gplan"; } \
+  && ok "a worker or git that dies before a delegate is read makes rule G name nobody" \
+  || no "rule G judged peers without the delegates of a repo it never read"
 unset PARASITE_MIN_REPOS PARASITE_MIN_BYTES PARASITE_TEXT_MAX_BYTES
 
 

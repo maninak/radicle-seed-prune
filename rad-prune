@@ -1354,7 +1354,7 @@ fi
 need="basename cp cut date dirname du grep mkdir mv readlink rm stat sync tail"
 # A scan's extra needs. `nproc` is omitted since its one call has a fallback.
 if [ "$CMD" != quarantine ]; then
-  need="$need awk cat df find git head jq mktemp od sed sha1sum sort tail touch tr"
+  need="$need awk cat dd df find git head jq mktemp od sed sha1sum sort tail touch tr"
   need="$need iconv uniq wc xargs"
 fi
 if [ "$QVERB" = files ]; then need="$need awk git jq od"; fi
@@ -3983,8 +3983,12 @@ for d; do
   if [ "$is_profile" = yes ]; then printf '%s\n' "${d##*/}" >> "$profiles" || exit 1; fi
   # The delegates go last: they may be empty, and `read` with a tab IFS folds an empty field
   # into the next one.
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${d##*/}" "${birth:-0}" "${last:-0}" "$refhash" \
+  printf -v row '%s\t%s\t%s\t%s\t%s\t%s\t%s' "${d##*/}" "${birth:-0}" "${last:-0}" "$refhash" \
          "$vis" "${signers:--}" "${dids// /,}"
+  # The workers share one file, so a row must be one write or another's lands inside it. bash
+  # writes 4096 bytes at a time, which about 80 delegates fill. dd gathers the row first.
+  if [ "${#row}" -lt 4000 ]; then printf '%s\n' "$row"
+  else printf '%s\n' "$row" | dd obs=1M status=none; fi
 done
 LIFE
 } > "$tmp/life.sh"
@@ -4534,7 +4538,9 @@ trap 'rm -f "$t" "$t.hits" "$t.n" "$t.walk"' EXIT
 # reach, with its size; "n" a listed id that counts for nothing, with why; "p" a repo whose
 # listed files no such branch reaches; "=" the end of a repo, with the bytes its delegates'
 # branches reach. Rows print only once a repo is checked to the end, so a failure leaves just
-# its name on fd 4.
+# its name on fd 4. The workers share one file, so each row is flushed as one write. cat would
+# cut rows at 128 KB, and its copy_file_range (coreutils 9) can write over another's.
+emit() { awk '{ print; fflush() }' "$@"; }
 for d; do
   rid=${d##*/}
   # Every listed id the store holds, by any route. A missing one prints "<oid> missing".
@@ -4562,7 +4568,7 @@ for d; do
   # and is not walked. Otherwise a stock icon shared with a denied repo sends every holder
   # through a walk on each list change.
   if [ "$stored" -lt "$min_bytes" ]; then
-    [ ! -s "$t.n" ] || cat "$t.n"; printf '=\t%s\t0\n' "$rid"; echo "$rid" >&3; continue
+    [ ! -s "$t.n" ] || emit "$t.n"; printf '=\t%s\t0\n' "$rid"; echo "$rid" >&3; continue
   fi
   # --count stops one past rule F's cap, keeping a 152k-ref repo out of a variable. Over it,
   # the repo goes unjudged as in rule F.
@@ -4591,9 +4597,9 @@ for d; do
     # A torn listing shrinks the total and raises the listed share, so the repo goes unjudged.
     case "${PIPESTATUS[*]}" in (*[1-9]*) echo "$rid" >&4; continue ;; esac
   fi
-  cat "$t.n"
+  emit "$t.n"
   grep -q '^h' "$t.walk" || printf 'p\t%s\t%s\n' "$rid" "$(wc -l < "$t.hits")"
-  cat "$t.walk"; echo "$rid" >&3
+  emit "$t.walk"; echo "$rid" >&3
 done
 COPY
   # Cached rows answer for the list they were checked against. A changed list re-checks every
@@ -4825,7 +4831,7 @@ walk_repo() {
   read_delegates "$d"
   # Every row carries the rid in field 2, the one field the run cache reuses rows by.
   if [ -z "$dids" ]; then printf 'u\t%s\n' "$rid"; return 0; fi
-  for nid in $dids; do printf 'd\t%s\t%s\n' "$rid" "$nid"; done
+  for nid in $dids; do printf 'd\t%s\t%s\n' "$rid" "$nid" || return 1; done
   # --count stops one past the cap, keeping a 152k-ref repo out of a variable. It shares rule
   # F's MEDIA_MAX_REFS, since both pay the same cost of walking every peer's refs.
   allrefs=$(GIT_DIR="$d" git for-each-ref --count=$(( max_refs + 1 )) \
@@ -4859,10 +4865,12 @@ walk_repo() {
   for nid in $(cut -f1 <<<"${strangers#$'\n'}" | sort -u); do
     mine=$(awk -F'\t' -v n="$nid" '$1 == n { print $2 }' <<<"${strangers#$'\n'}")
     only_in "$d" "$mine" "$own" > "$blobs" || return 1
+    # The workers share one file, so each row is flushed as one write. Cut in half, a row can
+    # swallow the delegate row that clears a peer.
     split_bytes < "$blobs" \
       | awk -v nid="$nid" -v rid="$rid" '
-          $1 == "b" { printf "b\t%s\t%s\t%s\t%s\n", rid, nid, $2, $3 }
-          $1 == "=" { printf "=\t%s\t%s\t%s\t%s\n", rid, nid, $2, $3 }'
+          $1 == "b" { printf "b\t%s\t%s\t%s\t%s\n", rid, nid, $2, $3; fflush() }
+          $1 == "=" { printf "=\t%s\t%s\t%s\t%s\n", rid, nid, $2, $3; fflush() }'
   done
   return 0
 }
@@ -4888,6 +4896,27 @@ PEER
   # Reused rows go back beside the fresh ones, because the verdict is corpus-wide: a peer's
   # spread counts across all storage, and a delegate row in any repo clears that peer.
   cache_reuse "peer" 2 peer >> "$tmp/peer"
+  # A delegate row lost to a dead worker, or inside a row that is not whole, could be the one
+  # that clears a peer. So then no repo counts as answered: the rule names nobody, and the next
+  # run reads them all again. A repo whose listing fails has printed its delegates already. A
+  # "u" row is no answer where the activity scan did read delegates (its field 7). A check has
+  # no rows for the repos it does not judge.
+  norows=/dev/null; [ "$CMD" != check-mine ] || norows=$tmp/cached-peer
+  if ! why=$(awk -F'\t' -v norows="$norows" -v keys="$tmp/keys" -v lives="$tmp/lives" '
+        FILENAME == norows { skip[$1] = 1; next }
+        FILENAME == keys   { if (!($1 in skip)) want[$1] = 1; next }
+        FILENAME == lives  { if ($7 != "") known[$1] = 1; next }
+        $1 == "u" && NF == 2 { if (!($2 in known)) delete want[$2]; next }
+        $1 == "d" && NF == 3 { delete want[$2]; next }
+        $1 == "x" && NF == 2 { next }
+        NF == 5 && $5 ~ /^[0-9]+$/ && (($1 == "b" && $4 ~ /^[0-9a-f]+$/) ||
+                                       ($1 == "=" && $4 ~ /^[0-9]+$/)) { next }
+        { gsub(/[^ -~]/, " "); print "a row is not whole: " substr($0, 1, 200); bad = 1; exit }
+        END { if (!bad) for (rid in want) { print "no delegates read for some repo, such as " rid; bad = 1; break }
+              exit bad }' "$norows" "$tmp/keys" "$tmp/lives" "$tmp/peer"); then
+    echo "# WARN the parasite-peer rule (G) names no peer this run: ${why:-its check failed}." >&2
+    : > "$tmp/peer"
+  fi
   cache_save  "peer" "$tmp/peer"
   # Only the end-of-repo marker counts as an answer, since delegate rows print before the walk
   # and would count a repo whose worker died mid-walk.
@@ -4898,11 +4927,13 @@ fi
 # A repo we could not fully read has an untrustworthy size and age, so it leaves the plan.
 # find and du name the failing path; its component after $STORAGE/ is the rid. Unlike matching
 # a rid pattern, that is exact for any rid length and literal where the path holds glob chars.
+# find and du write a message in parts, so two workers' can share a line, which may name two.
 while IFS= read -r line; do
-  rid=${line#*"$STORAGE/"}
-  [ "$rid" = "$line" ] && continue          # this error is not about a repo dir
-  rid=${rid%%/*}; rid=${rid%%\'*}           # first component, minus find/du's closing quote
-  case "$rid" in ?*) printf '%s\n' "$rid" ;; esac
+  while [[ $line == *"$STORAGE/"* ]]; do
+    line=${line#*"$STORAGE/"}
+    rid=${line%%/*}; rid=${rid%%\'*}        # first component, minus find/du's closing quote
+    case "$rid" in ?*) printf '%s\n' "$rid" ;; esac
+  done
 done < "$scanerr" | sort -u > "$tmp/scanfail"
 nscanerr=$(wc -l < "$scanerr"); nscanfail=$(wc -l < "$tmp/scanfail")
 if [ "$nscanerr" -gt 0 ]; then
