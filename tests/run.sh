@@ -1897,6 +1897,20 @@ out=$(RSP_NO_LS=1 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 run)
   && ok "a listed delegate of a repo kept as private is not blocked" \
   || no "the deny list would block the delegate of a repo kept as private"
 rm -f "$AUDIT_DIR/deny.txt"
+# jq refuses a document nested this deep, which Radicle takes, and a regex over it takes minutes.
+{ printf '{"delegates":["did:key:%s"],"x":' "$(dlg zpriv7)"
+  printf '%.0s{"visibility":{"allow":[' {1..35000}; printf '%.0s]}}' {1..35000}
+  printf ',"visibility":{"type":"private"}}'; } | put_id zpriv7 refs/rad/id
+out=$(RSP_NO_LS=1 timeout 60 "$SCRIPT" 2>&1)
+grep -qE '^#   zpriv7 +private$' <<<"$out" \
+  && ok "a deeply nested identity document neither stalls a run nor hides that a repo is private" \
+  || no "a deeply nested identity document stalled the run, or its private repo reads as public"
+printf '{"delegates":["did:key:%s"],"x":"\\ud800","zz":{"type":"private"}}' "$(dlg zpriv7)" \
+  | put_id zpriv7 refs/rad/id
+out=$(RSP_NO_LS=1 "$SCRIPT" 2>&1)
+grep -q '^# PLAN' <<<"$out" && ! grep -qE '^#   zpriv7 +private$' <<<"$out" \
+  && ok "a document jq refuses is not private for another field that says so" \
+  || no "a public repo passed as private by a field that is not its visibility"
 
 # --- RAD_HOME reaches rad as environment --- A RAD_HOME rad cannot see sends it to the
 # default home, which plans zero repos. Unset in the caller, so the stub sees only what

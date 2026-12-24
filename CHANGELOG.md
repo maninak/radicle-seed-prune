@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format is based on 
 ### Fixed
 
 - **The parasite-peer (G) and malware (H) rules no longer risk naming an innocent peer when part of a scan fails.** If you use `--block-peers`, upgrade before the next run. Then look at each peer on a `blocked-peer` line in the audit logs, and run `rad unfollow <nid>` for any that you know is innocent or that the rule [never names](./README.md#rule-g-parasite-peers).
+- Reading identity documents is faster.
 - **Issues, patches and repos written by Radicle 1.11 are read correctly**, so a real project with a lot of media is no longer pruned as a dump. The malware rule (H) can now name identities it used to miss, so with `MALWARE_PRUNE=1`, or `recommended` on NixOS, do a dry run after upgrading.
 - **A storage directory that is a symlink is now scanned**, where every run used to say there was nothing to prune. If yours is one, do a dry run right after upgrading, because the next scheduled run will prune for the first time.
 - **A run stops with exit 5 when storage is empty but the last run left repos there**, as when the disk is not mounted, and `quarantine purge` and `quarantine delete --all` stop when storage is empty but the quarantine is not. If storage is meant to be empty, run `rad prune --force` once, without `--apply`.

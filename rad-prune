@@ -4013,7 +4013,6 @@ repos_to_read() {                 # $1 = file listing rids the cache already ans
 # refs are listed without dates.
 t=$(mktemp) || exit 1
 trap 'rm -f "$t"' EXIT
-re_private='"visibility":\{("allow":\[[^]]*\],)?"type":"private"\}\}$'
 for d; do
   GIT_DIR="$d" git for-each-ref --sort=creatordate \
     --format='%(creatordate:unix) %(objectname) %(refname)' 2>/dev/null > "$t" \
@@ -4061,14 +4060,20 @@ for d; do
   # Ours or private, read from the repo itself so a misread `rad ls` is not the only guard.
   # Ours when this node signed refs here, which nobody else can do; a delegate list naming us
   # is not enough, since anybody can publish one.
-  # Private when the document ends on a private visibility as rad writes it. Only the top-level
-  # object's last member can end right before the final "}", since a JSON string cannot hold an
-  # unescaped quote. A document written otherwise goes to jq if it spells or escapes "private".
+  # Private when jq says so, asked only if the document spells or escapes "private". When jq
+  # refuses the text, a private visibility at its end decides, as rad writes it. A killed helper
+  # keeps the repo. grep and not a bash regex, which can take minutes on a document near the
+  # size limit.
   vis=-
   if [[ " $signed " == *" $our_nid "* ]]; then vis=ours
-  elif [[ $iddoc =~ $re_private ]]; then vis=private
-  elif [[ $iddoc == *private* || $iddoc == *\\* ]] \
-       && printf '%s\n' "$iddoc" | jq -e '.visibility.type == "private"' >/dev/null 2>&1; then vis=private
+  elif [[ $iddoc == *private* || $iddoc == *\\* ]]; then
+    printf '%s\n' "$iddoc" | jq -e '.visibility.type == "private"' >/dev/null 2>&1; rc=$?
+    if [ "$rc" = 0 ] || [ "$rc" -ge 126 ]; then vis=private
+    elif [ "$rc" != 1 ]; then
+      printf '%s' "$iddoc" \
+        | grep -qzE '"visibility":\{("allow":\[[^]]*\],)?"type":"private"\}\}$'
+      [ $? = 1 ] || vis=private
+    fi
   fi
   # A profile has the payload key dev.radicle.actor. The text alone may sit in a description, so
   # jq looks for the key and exits 1 when it is absent. When jq fails otherwise, or the document
