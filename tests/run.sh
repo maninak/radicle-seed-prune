@@ -1693,6 +1693,12 @@ git --git-dir="$gdir" update-ref -d "refs/namespaces/$STRANGER_NID/refs/rad/id"
 git --git-dir="$gdir" update-ref "refs/namespaces/$CONTRIB/refs/rad/sigrefs" "$idref"
 only_para cache-9 && ok "a repo without its own identity spares every peer with refs in it" \
   || no "rule G named a peer of a repo without its own identity, or judged nobody"
+# A namespace is a folder name here, and one that spells a command must stay text.
+git --git-dir="$gdir" update-ref 'refs/namespaces/$(touch${IFS}ran)/refs/rad/sigrefs' "$idref"
+( cd "$ROOT" && only_para cache-11 ) && [ ! -e "$ROOT/ran" ] \
+  && ok "a peer name that spells a command is never run" \
+  || no "rule G ran a command from a peer's name, or judged nobody"
+git --git-dir="$gdir" update-ref -d 'refs/namespaces/$(touch${IFS}ran)/refs/rad/sigrefs'
 git --git-dir="$gdir" update-ref -d "refs/namespaces/$CONTRIB/refs/rad/sigrefs"
 # Documents Radicle takes and jq refuses, or that spell a key in another base.
 printf '{"x":"\\ud800","delegates":["did:key:%s"]}' "$CONTRIB" | put_id zparaown refs/rad/id

@@ -5312,8 +5312,8 @@ if [ -s "$tmp/parasites" ]; then
   while [ -z "$unread" ] && [ "${#SUSPECT[@]}" -gt 0 ] && IFS= read -r -d '' d; do
     read_delegates "$d"
     case $idstate in
-      ok)     for nid in $dids; do unset "SUSPECT[$nid]"; done ;;
-      headless) for nid in $claimed; do unset "SUSPECT[$nid]"; done ;;
+      ok)     for nid in $dids; do unset 'SUSPECT[$nid]'; done ;;
+      headless) for nid in $claimed; do unset 'SUSPECT[$nid]'; done ;;
       failed) [ ! -d "$d" ] || unread="the identity of rad:${d##*/} cannot be read" ;;
       *)      nunknown=$((nunknown + 1)) ;;
     esac
@@ -5331,7 +5331,7 @@ if [ -s "$tmp/parasites" ]; then
                  "refs/namespaces/$nid/" 2>/dev/null) \
           || { [ ! -d "$STORAGE/$rid" ] || unread="the refs of rad:$rid cannot be read"; continue; }
         [ -n "$held" ] || continue
-        unset "SUSPECT[$nid]"; unjudged=$((unjudged + 1)); unjudged_in=${unjudged_in:-$rid}
+        unset 'SUSPECT[$nid]'; unjudged=$((unjudged + 1)); unjudged_in=${unjudged_in:-$rid}
       done
     done < "$tmp/peer-unjudged"
   fi
