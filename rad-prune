@@ -132,7 +132,7 @@
 #     and an answer, either a y at the prompt or --yes standing in for it:
 #       one file of theirs, byte for byte, in >= PARASITE_MIN_REPOS repos they do not delegate
 #       AND >= PARASITE_MIN_BYTES of media across those repos
-#       AND < PARASITE_TEXT_MAX_BYTES of anything else, anywhere
+#       AND < PARASITE_TEXT_MAX_BYTES of anything else, in all repos they do not delegate
 #       AND they are not a delegate of ANY repo in storage, and are not us
 #
 #   Rule H - malware operations. Judges an IDENTITY, then single repos. By default it prunes
@@ -4975,7 +4975,10 @@ walk_repo() {
   for ref in "${refs[@]}"; do
     case $ref in
       refs/heads/*|refs/tags/*|refs/cobs/*|refs/rad/*) own+=$'\n'"$ref"; continue ;;
-      refs/namespaces/*) nid=${ref#refs/namespaces/}; nid=${nid%%/*} ;;
+      # The node signs sigrefs by itself in every repo a peer clones, so it is nothing written.
+      # Compared whole, because a "*" here would also match a branch that ends the same way.
+      refs/namespaces/*) nid=${ref#refs/namespaces/}; nid=${nid%%/*}
+                         [ "$ref" != "refs/namespaces/$nid/refs/rad/sigrefs" ] || continue ;;
       *) continue ;;
     esac
     case " $dids " in
@@ -4990,11 +4993,15 @@ walk_repo() {
   only_in "$d" "$combined" "$own" > "$blobs" || return 1
   [ -s "$blobs" ] || return 0
   media_here=$(split_bytes < "$blobs" | awk '$1 == "=" { print $2 }') || return 1
-  [ "$media_here" -gt 0 ] || return 0
+  # An "n" row says peers wrote here without any media. Only a peer about to be named has that
+  # text counted, by a second call with TEXT_FOR, because a walk per peer of every such repo
+  # is slow on a big seed.
+  if [ "$media_here" = 0 ] && [ -z "$text_for" ]; then printf 'n\t%s\n' "$rid"; return; fi
   # Media is there, so list per peer to learn whose. A peer with nothing of its own costs one
   # walk that ends at the first shared commit.
   nids=$(cut -f1 <<<"${strangers#$'\n'}" | sort -u) || return 1
   for nid in $nids; do
+    [ -z "$text_for" ] || [[ $text_for == *" $nid "* ]] || continue
     mine=$(awk -F'\t' -v n="$nid" '$1 == n { print $2 }' <<<"${strangers#$'\n'}") || return 1
     only_in "$d" "$mine" "$own" > "$blobs" || return 1
     # The workers share one file, so each row is flushed as one write. Cut in half, a row can
@@ -5007,6 +5014,10 @@ walk_repo() {
   done
   return 0
 }
+text_for=""
+if [ -n "$TEXT_FOR" ]; then
+  [ -s "$TEXT_FOR" ] && text_for=" $(tr '\n' ' ' < "$TEXT_FOR")" || exit 1
+fi
 blobs=$(mktemp) || exit 1
 trap 'rm -f "$blobs"' EXIT
 for d; do
@@ -5022,7 +5033,7 @@ PEER
   to_read=$(repos_left peer)
   progress_start "parasite (G)" "$to_read" "$tmp/peer-done"
   repos_to_read "$tmp/cached-peer" \
-    | xargs -0r -P "$JOBS" -n "$(batch_size "$to_read")" "$BASH_BIN" "$tmp/peer.sh" \
+    | TEXT_FOR="" xargs -0r -P "$JOBS" -n "$(batch_size "$to_read")" "$BASH_BIN" "$tmp/peer.sh" \
         > "$tmp/peer" 3> "$tmp/peer-done" || true
   progress_stop
   phase_shortfall "parasite-peer rule (G)" "$to_read" "$tmp/peer-done"
@@ -5239,7 +5250,8 @@ done < "$tmp/copies"
 # their repos replicating (the node filters delegate refs through the block list before
 # checking the signature threshold).
 : > "$tmp/parasites"; nunknown=0
-if rule_on G && [ -s "$tmp/peer" ]; then
+# Reads the scan's rows from the files given.
+judge_peers() {
   awk -F'\t' -v k="$PARASITE_MIN_REPOS" -v minb="$PARASITE_MIN_BYTES" \
              -v maxt="$PARASITE_TEXT_MAX_BYTES" -v us="$OUR_NID" '
       $1 == "d" && NF == 3 { delegate[$3] = 1; next }
@@ -5265,7 +5277,24 @@ if rule_on G && [ -s "$tmp/peer" ]; then
           printf "%s\t%d\t%d\t%.0f\t%.0f\t%s\n",
                  nid, widest[nid], repos[nid], media[nid], other[nid], worst[nid]
         }
-      }' "$tmp/peer" | sort -k2,2nr > "$tmp/parasites"
+      }' "$@" | sort -k2,2nr
+}
+if rule_on G && [ -s "$tmp/peer" ]; then judge_peers "$tmp/peer" > "$tmp/parasites"; fi
+# What a peer about to be named wrote in the repos that hold no media, which the scan left out.
+# A repo this could not read counts as not judged, and then its peers are left out below.
+if [ -s "$tmp/parasites" ]; then
+  awk -F'\t' '$1 == "n" { print $2 }' "$tmp/peer" | sort -u > "$tmp/peer-textonly"
+  cut -f1 "$tmp/parasites" > "$tmp/peer-suspects"
+  to_read=$(wc -l < "$tmp/peer-textonly")
+  progress_phases=$((progress_phases + 1))
+  progress_start "peer text (G)" "$to_read" "$tmp/peer-text-done"
+  awk -v dir="$STORAGE/" '{ printf "%s%s%c", dir, $0, 0 }' "$tmp/peer-textonly" \
+    | TEXT_FOR="$tmp/peer-suspects" xargs -0r -P "$JOBS" -n "$(batch_size "$to_read")" \
+        "$BASH_BIN" "$tmp/peer.sh" > "$tmp/peer-text" 3> "$tmp/peer-text-done" || true
+  progress_stop
+  judge_peers "$tmp/peer" "$tmp/peer-text" > "$tmp/parasites"
+  awk -F'\t' 'FILENAME == ARGV[1] { if ($1 == "x") done[$2] = 1; next }
+              !($1 in done) { print "u\t" $1 }' "$tmp/peer-text" "$tmp/peer-textonly" >> "$tmp/peer"
 fi
 # Before anybody is named, every repo in storage is asked for its delegates again, one at a time,
 # because the scan above can miss a repo whose worker died. Most runs have nobody to name and
@@ -5273,6 +5302,8 @@ fi
 # names nobody. One without a readable identity by nature clears nobody and is counted, and a
 # headless one clears whoever may be its delegate. A name with a dot is the node's own leftover.
 if [ -s "$tmp/parasites" ]; then
+  # Each unset below has its name in single quotes, or bash expands the peer's name a second time
+  # and runs a command that name spells.
   declare -A SUSPECT=()
   while IFS=$'\t' read -r nid _; do SUSPECT[$nid]=1; done < "$tmp/parasites"
   unread=""

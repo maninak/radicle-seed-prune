@@ -464,7 +464,7 @@ A peer is named when all of:
 
 1. A single file of the peer's own, matched byte for byte, sits in at least `PARASITE_MIN_REPOS` (10) repos that the peer is not a delegate of and whose own refs do not hold that file.
 2. The peer's media in the repos it is not a delegate of adds up to at least `PARASITE_MIN_BYTES` (1 MiB).
-3. The peer pushed less than `PARASITE_TEXT_MAX_BYTES` (16 KiB) of anything else into the repos where non-delegates pushed media.
+3. The peer pushed less than `PARASITE_TEXT_MAX_BYTES` (16 KiB) of anything else into all the repos it is not a delegate of.
 
 A delegate of any repo in storage is never accused, and neither is this node itself.
 

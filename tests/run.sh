@@ -1716,6 +1716,34 @@ e_tree zparatxt 60 "refs/namespaces/$WRITER/refs/cobs/xyz.radicle.issue/ddd" \
        "notes.md:8192" "own.mp4:20000:mp4"
 git --git-dir="$STORAGE/zpara1" update-ref -d "refs/namespaces/$WRITER/refs/cobs/xyz.radicle.issue/ddd"
 mkdir -p "$ROOT/dead"
+# With no media beside it, only the second look at the peers about to be named finds the text.
+cp -a "$STORAGE/zparaown" "$STORAGE/zparatxt2"
+mv "$STORAGE/zparatxt" "$ROOT/"
+e_tree zparatxt2 60 "refs/namespaces/$WRITER/refs/cobs/xyz.radicle.issue/ddd" "notes.md:8192"
+# What a node signs by itself is no text, or cloning enough repos would clear a peer.
+e_tree zparatxt2 60 "refs/namespaces/$PARA/refs/rad/sigrefs" "refs:8192" "signature:64"
+only_para text-1 && only_para text-1 \
+  && ok "a peer's text in a repo without media clears it, also when the scan is cached" \
+  || no "rule G named a peer who writes in repos that hold no media"
+git --git-dir="$STORAGE/zparatxt2" update-ref -d "refs/namespaces/$PARA/refs/rad/sigrefs"
+hide(){ for d in "$STORAGE"/zpara[123]; do
+  git --git-dir="$d" for-each-ref --format='%(refname)' "refs/namespaces/$PARA/" | while read -r r; do
+    git --git-dir="$d" update-ref "refs/namespaces/$PARA/refs/heads/x$((n += 1))/refs/rad/sigrefs" "$r"
+    git --git-dir="$d" update-ref -d "$r"; done; done; }
+n=0; hide; only_para text-3 \
+  && ok "a peer cannot hide its media on a branch named like the refs a node signs" \
+  || no "rule G missed media on a branch named like the refs a node signs"
+cat > "$ROOT/dead/awk" <<DEAD
+#!/bin/sh
+[ -z "\$TEXT_FOR" ] || kill -9 \$\$
+exec $(command -v awk) "\$@"
+DEAD
+chmod +x "$ROOT/dead/awk"
+PATH="$ROOT/dead:$PATH" only_para text-2 \
+  && grep -q '(G) leaves out 1 peer with refs .* as rad:zparatxt2' <<<"$gplan" \
+  && ok "a peer is not named when the second look at its text dies" \
+  || no "rule G named a peer whose text it could not read"
+rm -rf "$STORAGE/zparatxt2"; mv "$ROOT/zparatxt" "$STORAGE/"
 cat > "$ROOT/dead/awk" <<DEAD
 #!/bin/sh
 case "\$* \$(ps -o args= -p \$PPID)" in *"\$DEAD_AWK"*/zparatxt) kill -9 \$\$ ;; esac
