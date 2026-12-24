@@ -418,6 +418,9 @@ MEDIA_SNIFF_MAX_FILES=200                        # most files read in any one re
 # minutes of walking to learn a widely replicated repo is not a dump. Four repos there exceed
 # this and the next has 2942 refs, so the cap sits in a wide gap.
 MEDIA_MAX_REFS="${MEDIA_MAX_REFS:-10000}"
+# Ref names are read up to here, four times what 10,000 ordinary names fill. A repo with more is
+# treated like one over MEDIA_MAX_REFS.
+MAX_REF_BYTES=4194305
 # Most issue and patch ops a repo can have and still be judged, counting a patch's commits no
 # delegate branch holds. Each op naming a delegate's key costs a signature check, and anybody
 # can push ops naming any key. On a 13k-repo seed the busiest projects have about 11k, and one
@@ -854,31 +857,114 @@ JUNK_WORD_REGEX="(^|[-_.])($JUNK_WORDS)([-_.]|$)"
 JUNK_EXACT_REGEX='^(foo|bar|baz)$'
 JUNK_ID_MIN_LEN="${JUNK_ID_MIN_LEN:-8}"
 
-# Sets $dids to a repo's delegates, space-separated (empty when unreadable), and $iddoc to the
-# identity document. $1 = the repo's git dir, $2 = the refs/rad/id revision, newest by default.
+# git lists a refs folder it may not enter, and an emptied packed-refs, as holding no refs.
+refs_read() {                       # $1 = the repo's git dir
+  local dir
+  for dir in "$1/refs" "$1/refs/rad" "$1/refs/namespaces"; do
+    [ ! -e "$dir" ] || { [ -r "$dir" ] && [ -x "$dir" ]; } || return 1
+  done
+  [ ! -e "$1/packed-refs" ] || [ -s "$1/packed-refs" ]
+}
+
+# Sets $claimed to the peers who may be delegates of a repo that has no delegates to read, one a
+# line: whoever has a namespace in it, and every did:key in a namespace's identity document.
+# Fails when git does. $1 = the repo's git dir, $2 = the most bytes a document may have. The small
+# documents are read first, 4 MiB in all, because any peer can add one.
+claimed_in() {
+  local IFS=' '
+  # shellcheck disable=SC2034  # read by the workers too, heredocs shellcheck skips
+  claimed=$(
+    {
+      GIT_DIR="$1" git for-each-ref --format='%(refname)' refs/namespaces 2>/dev/null \
+        | awk -F/ '!seen[$3]++ { print $3 }'
+      case "${PIPESTATUS[*]}" in ('0 0') ;; (*) exit 1 ;; esac
+      GIT_DIR="$1" git for-each-ref --format='%(refname):embeds/radicle.json' \
+          'refs/namespaces/*/refs/rad/id' 2>/dev/null \
+        | GIT_DIR="$1" git cat-file --batch-check 2>/dev/null \
+        | sort -k3,3n \
+        | awk -v max="$2" '$2 == "blob" && !seen[$1]++ && $3 <= max && (sum += $3) <= 4194304 {
+                             print $1 }' \
+        | GIT_DIR="$1" git cat-file --batch 2>/dev/null \
+        | grep -aoE 'did:key:z[1-9A-HJ-NP-Za-km-z]+' \
+        | sed 's/^did:key://'
+      # grep exits 1 when it finds none.
+      case "${PIPESTATUS[*]}" in ('0 0 0 0 0 '[01]' 0') ;; (*) exit 1 ;; esac
+    } | sort -u
+    case "${PIPESTATUS[*]}" in ('0 0') ;; (*) exit 1 ;; esac)
+}
+
+# Sets $dids to a repo's delegates, space-separated and each once (empty when unreadable), $iddoc
+# to the identity document, and $idstate to what the read came to: ok, none (the repo has no
+# identity), oversized, headless, or failed. $1 = the repo's git dir, $2 = the refs/rad/id
+# revision, newest by default.
+# Headless is a repo with peers' refs and no identity of its own, as a clone cut short leaves, or
+# one whose document names no delegate in the form refs use. $claimed then holds who may be one.
+# Failed is only what a peer cannot cause, a damaged repo or a killed git, because rules G and H
+# name nobody over one such repo.
 # Delegates come only from the document's top-level "delegates" list: the node writes
 # refs/rad/id only after verifying its signatures, and the rest of the tree is free text where
 # a quoted did:key is not a delegate. Heartwood's canonical JSON puts that list first, so a
 # list of plain did:keys is read without a fork; any other layout (a nested "delegates" first,
-# escaped did:keys) goes through jq. Sets variables rather than printing, since it runs once
-# per repo and a command substitution would fork each time.
+# escaped did:keys) goes through jq. Radicle takes some JSON that jq refuses, and there every
+# did:key in the text counts, since one too many only spares. Sets variables rather than
+# printing, since callers need more than one.
+# git names the size first, and a document over 1 MiB is left unread, because its author is
+# anybody and Radicle does not bound it. The most delegates Radicle takes (255) fill 16 KiB, and
+# a list of more is no list Radicle made, so it counts as oversized too.
+# The size is a call of its own, because cat-file --batch loads the document before it prints.
 read_delegates() {
-  local doc list rev=${2:-refs/rad/id} did='"did:key:z[1-9A-HJ-NP-Za-km-z]+"'
+  local head="" doc="" list="" nid tree rc=0 max=1048576 rev=${2:-refs/rad/id}
+  local did='"did:key:z[1-9A-HJ-NP-Za-km-z]+"' IFS=$' \t\n'
   local re_list="^\\{\"delegates\":\\[($did(,$did)*)\\]"
-  local re_did='did:key:(z[1-9A-HJ-NP-Za-km-z]+)(.*)'
-  dids=""; iddoc=""
-  doc=$(GIT_DIR="$1" git cat-file blob "$rev:embeds/radicle.json" 2>/dev/null) || return 0
+  local -A seen=()
+  dids=""; claimed=""; iddoc=""; idstate=failed
+  head=$(GIT_DIR="$1" git cat-file --batch-check 2>/dev/null <<<"$rev:embeds/radicle.json") \
+    || return 0
+  case $head in
+    *' missing') ;;
+    *' blob '*)
+      [ "${head##* }" -le "$max" ] || { idstate=oversized; return 0; }
+      IFS= read -r -N "${head##* }" doc \
+        < <(GIT_DIR="$1" git cat-file blob "${head%% *}" 2>/dev/null) || return 0 ;;
+    *) return 0 ;;
+  esac
+  # git says "missing" for a damaged repo as well, so only one whose tree reads and holds no
+  # document, or whose refs read and hold no identity, has none.
+  if [ -z "$doc" ]; then
+    if tree=$(GIT_DIR="$1" git ls-tree "$rev" embeds/radicle.json 2>/dev/null); then
+      [ -n "$tree" ] || idstate=none
+    else
+      GIT_DIR="$1" git rev-parse -q --verify "$rev" >/dev/null 2>&1 || rc=$?
+      { [ "$rc" = 1 ] && [ ! -e "$1/$rev" ] && refs_read "$1" && claimed_in "$1" "$max"; } \
+        || return 0
+      idstate=none; [ -z "$claimed" ] || idstate=headless
+    fi
+    return 0
+  fi
+  # Not ${doc%...}, which takes seconds on a document near the limit.
+  [ "${doc: -1}" != $'\n' ] || doc=${doc:0:${#doc}-1}
   # shellcheck disable=SC2034  # read by the activity scan's worker, a heredoc shellcheck skips
   iddoc=$doc
   if [[ $doc =~ $re_list ]]; then
     list=${BASH_REMATCH[1]}
   else
-    list=$(jq -r '[.delegates[]? | strings] | join(" ")' <<<"$doc" 2>/dev/null) || return 0
+    list=$(jq -r '.delegates[]? | strings' <<<"$doc" 2>/dev/null) || rc=$?
+    # jq says 2 to 5 for text it does not take, and a signal's number when it was killed.
+    [ "$rc" -lt 126 ] || return 0
+    [ "$rc" = 0 ] || list=$doc
+    # Only grep's 1 means it found none.
+    list=$(grep -aoE 'did:key:z[1-9A-HJ-NP-Za-km-z]+' <<<"$list") || [ $? = 1 ] || return 0
   fi
-  while [[ $list =~ $re_did ]]; do
-    dids="$dids${dids:+ }${BASH_REMATCH[1]}"
-    list=${BASH_REMATCH[2]}
+  # Split once and each delegate kept once, so a long list costs no more than its length.
+  IFS=$',\n'
+  for nid in $list; do
+    nid=${nid#\"}; nid=${nid#did:key:}; nid=${nid%\"}
+    [ -z "${seen[$nid]:-}" ] || continue
+    seen[$nid]=1; dids+=" $nid"
+    [ "${#seen[@]}" -le 255 ] || { dids=""; idstate=oversized; return 0; }
   done
+  if [ -n "$dids" ]; then dids=${dids:1}; idstate=ok
+  elif claimed_in "$1" "$max"; then idstate=headless; fi
   return 0
 }
 
@@ -967,12 +1053,14 @@ delegate_ops() {
                      if (tree != "" && sig != "") ops[++k] = tree " " nid " " sig
                      tree = ""; nid = ""; sig = ""; insig = 0; next }
         /^tree /   { tree = $2; next }
-        /^author / { if (match($0, /[@:]z[1-9A-HJ-NP-Za-km-z]+>/))
+        /^author / { if (match($0, /[@:]z[1-9A-HJ-NP-Za-km-z]+>/) && RLENGTH < 100)
                        nid = substr($0, RSTART + 1, RLENGTH - 2)
                      next }
         /^gpgsig -----BEGIN SSH SIGNATURE-----$/ { insig = 1; next }
         insig && /^ -----END SSH SIGNATURE-----$/ { insig = 0; next }
-        insig { sig = sig substr($0, 2) }
+        # An ed25519 signature takes about 300 characters. What a longer one holds past 1024 is
+        # dropped, so it checks out for nobody and stays out of a bash variable.
+        insig && length(sig) + length($0) <= 1024 { sig = sig substr($0, 2) }
         END { if (over) exit 1
               if (tree != "" && sig != "") ops[++k] = tree " " nid " " sig
               for (i = 1; i <= k; i++) print ops[i] }' \
@@ -3851,8 +3939,11 @@ fi
 
 progress_start "sizes" "$nrepos" "$tmp/du"
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
-  | xargs -0r -P "$JOBS" -n 64 du -sb --apparent-size 2>>"$scanerr" > "$tmp/du" || true
+  | xargs -0r -P "$JOBS" -n 64 "$BASH_BIN" -c \
+      'exec du -sb --apparent-size "$@" 2>>"$0.$$"' "$tmp/du-err" 2>>"$scanerr" > "$tmp/du" || true
 progress_stop
+# du writes a message in parts, so each du has a file of its own and no line mixes two.
+cat "$tmp"/du-err.* >> "$scanerr" 2>/dev/null || true
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\t%T@\n' 2>>"$scanerr" \
   > "$tmp/mtimes" || true
 
@@ -3909,26 +4000,32 @@ repos_to_read() {                 # $1 = file listing rids the cache already ans
   find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
     | grep -zvxFf "$tmp/cached-paths"
 }
-{ printf '#!/usr/bin/env bash\n'; declare -f read_delegates
+{ printf '#!/usr/bin/env bash\n'; declare -f refs_read claimed_in read_delegates
   printf 'our_nid=%q\n' "$OUR_NID"; printf 'now=%s\n' "$now"
   printf 'profiles=%q\n' "$tmp/profiles"
-  printf 'sigrefs_dir=%q\n' "$tmp/sigrefs.d"; cat <<'LIFE'
+  printf 'sigrefs_dir=%q\n' "$tmp/sigrefs.d"
+  printf 'oversized=%q\n' "$tmp/oversized"; printf 'unread=%q\n' "$tmp/life-unread"
+  printf 'headless_dir=%q\n' "$tmp/headless.d"; cat <<'LIFE'
 # The ref listing goes to a file, since one real repo has 152k refs. It is read for the dates
 # and signed refs, and again for the run cache fingerprint. One cut short, as by a full disk,
 # lacks the newest dates, so it is emptied and the repo's age is unknown.
+# git refuses to sort by date over one malformed commit, which any peer can push, so then the
+# refs are listed without dates.
 t=$(mktemp) || exit 1
 trap 'rm -f "$t"' EXIT
 re_private='"visibility":\{("allow":\[[^]]*\],)?"type":"private"\}\}$'
 for d; do
   GIT_DIR="$d" git for-each-ref --sort=creatordate \
-    --format='%(creatordate:unix) %(objectname) %(refname)' 2>/dev/null > "$t" || : > "$t"
+    --format='%(creatordate:unix) %(objectname) %(refname)' 2>/dev/null > "$t" \
+    || GIT_DIR="$d" git for-each-ref --format='- %(objectname) %(refname)' 2>/dev/null > "$t" \
+    || { : > "$t"; printf '%s\n' "${d##*/}" >> "$unread"; }
   # Only a numeric creatordate counts. refs/rad/sigrefs points at a blob with no creatordate,
   # so awk reads its OBJECT ID as field 1, and that id reaching an arithmetic test would leave
   # every age rule unable to judge the repo. --sort keeps the dated refs in order, so the first
   # is the oldest and the last the newest. The length bound stops an all-decimal object id
-  # passing as a 30-digit date. 0 is reserved for refs that would not list. A date over a week
-  # past this seed's clock is dropped, or a ref dated 3000 keeps the repo active and out of
-  # rules B and C for good; a week covers a fast clock.
+  # passing as a 30-digit date. 0 is reserved for refs that would not list with dates. A date
+  # over a week past this seed's clock is dropped, or a ref dated 3000 keeps the repo active and
+  # out of rules B and C for good; a week covers a fast clock.
   # Refs that list with no usable date print "u", which the run replaces with the day it first
   # saw the repo, or commits dated 1970 would keep the repo out of rules D and F and count it
   # against the scan guard.
@@ -3943,12 +4040,18 @@ for d; do
         split($NF, p, "/"); signed = signed " " p[3]
         print rid "\t" $(NF-1) " " $NF >> sigrefs }
       END { if (b != "")     printf "%s %s%s\n", b, l, signed
-            else if (NR > 0) printf "u u%s\n", signed
+            else if ($1 != "-" && NR > 0) printf "u u%s\n", signed
             else             printf "0 0%s\n", signed }' \
     "$t")
   refhash=$(sha1sum < "$t"); refhash=${refhash%% *}
   # The delegates, for the deny list.
   read_delegates "$d"
+  case $idstate in
+    oversized) printf '%s\n' "${d##*/}" >> "$oversized" ;;
+    failed)    printf '%s\n' "${d##*/}" >> "$unread" ;;
+    # For rule H alone. Other rules read the delegates below, and these are not known to be any.
+    headless)  printf '%s\n' "$claimed" >> "$headless_dir/$$" ;;
+  esac
   # Delegates who signed refs of their own here, for rule H. Anybody can be named a delegate,
   # but only that delegate can sign under their own namespace.
   signers=""
@@ -3993,11 +4096,18 @@ done
 LIFE
 } > "$tmp/life.sh"
 : > "$tmp/profiles"   # rid, for every repo that has the profile payload or may have it
-mkdir "$tmp/sigrefs.d"
+mkdir "$tmp/sigrefs.d" "$tmp/headless.d"; : > "$tmp/headless.d/none"
+: > "$tmp/oversized"; : > "$tmp/life-unread"
 progress_start "activity" "$nrepos" "$tmp/lives"
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
-  | xargs -0r -P "$JOBS" -n 64 "$BASH_BIN" "$tmp/life.sh" > "$tmp/lives" || true
+  > "$tmp/life-dirs" || true
+xargs -0r -P "$JOBS" -n 64 "$BASH_BIN" "$tmp/life.sh" < "$tmp/life-dirs" > "$tmp/lives" || true
 progress_stop
+noversized=$(wc -l < "$tmp/oversized")
+[ "$noversized" = 0 ] \
+  || echo "# WARN $noversized repo(s) hold an identity document over 1 MiB or 255 delegates," \
+          "more than Radicle takes, so no rule knows their delegates:" \
+          "$(sort "$tmp/oversized" | head -n "$top_evidence" | sed 's/^/rad:/' | paste -sd ' ')" >&2
 
 # ------------------------------------------------------------------------------- the run cache
 # Rules F and G and the denied-file search walk every repo's contents, most of a run's cost.
@@ -4179,7 +4289,7 @@ mkdir -p "$tmp/blobs"
 if rule_on F; then
   cat > "$tmp/media.sh" <<MEDIA
 #!/usr/bin/env bash
-$(declare -f read_delegates is_media is_archive unhex did_key_hex delegate_ops)
+$(declare -f refs_read claimed_in read_delegates is_media is_archive unhex did_key_hex delegate_ops)
 media_exts='$MEDIA_EXTS'
 text_exts='$MEDIA_TEXT_EXTS'
 text_names='$MEDIA_TEXT_NAMES'
@@ -4190,6 +4300,7 @@ sniff_big=$MEDIA_SNIFF_TEXT_BYTES
 sniff_max=$MEDIA_SNIFF_MAX_FILES
 text_max=$MEDIA_TEXT_MAX_BYTES
 max_refs=$MEDIA_MAX_REFS
+max_ref_bytes=$MAX_REF_BYTES
 MEDIA_MAX_OPS=$MEDIA_MAX_OPS
 tip_bytes=$MEDIA_TIP_BYTES
 archive_exts='$MEDIA_ARCHIVE_EXTS'
@@ -4280,7 +4391,10 @@ for d; do
   # --count stops one ref past the cap, which detects the cap and keeps a 152k-ref repo out of
   # a variable. First, so a repo over the cap costs only this call.
   allrefs=$(GIT_DIR="$d" git for-each-ref --count=$(( max_refs + 1 )) \
-              --format='%(refname)' 2>/dev/null) || { echo "$rid" >&4; continue; }
+              --format='%(refname)' 2>/dev/null | head -c "$max_ref_bytes"
+            exit "${PIPESTATUS[0]}") || { echo "$rid" >&4; continue; }
+  # git can end well before head's cut shows, so the size is checked too.
+  [ "${#allrefs}" -lt $((max_ref_bytes - 1)) ] || { echo "$rid" >&4; continue; }
   # A here-string can need room in /tmp. One that fails leaves the last repo's values standing.
   mapfile -t refs <<<"$allrefs" || { echo "$rid" >&4; continue; }
   [ "${#refs[@]}" -le "$max_refs" ] || { echo "$rid" >&4; continue; }
@@ -4297,10 +4411,10 @@ for d; do
   # COB's history also holds what everybody else wrote.
   # $tips is the branches and tags without refs/rad/ metadata, the files a person calls the
   # project's.
-  ours=""; tips=""; cobs=()
+  ours=(); tips=(); cobs=()
   for ref in "${refs[@]}"; do
     case $ref in
-      refs/heads/*|refs/tags/*) ours="$ours $ref^{tree}"; tips="$tips $ref^{tree}"; continue ;;
+      refs/heads/*|refs/tags/*) ours+=("$ref^{tree}"); tips+=("$ref^{tree}"); continue ;;
       refs/cobs/*)              cobs+=("$ref"); continue ;;
       refs/namespaces/*)
         nid=${ref#refs/namespaces/}; nid=${nid%%/*}
@@ -4309,21 +4423,21 @@ for d; do
     esac
     case $ref in
       */refs/cobs/*)                cobs+=("$ref") ;;
-      */refs/heads/*|*/refs/tags/*) ours="$ours $ref^{tree}"; tips="$tips $ref^{tree}" ;;
-      *)                            ours="$ours $ref^{tree}" ;;
+      */refs/heads/*|*/refs/tags/*) ours+=("$ref^{tree}"); tips+=("$ref^{tree}") ;;
+      *)                            ours+=("$ref^{tree}") ;;
     esac
   done
-  if [ -z "${ours// /}" ] && [ "${#cobs[@]}" = 0 ]; then
+  if [ "${#ours[@]}" = 0 ] && [ "${#cobs[@]}" = 0 ]; then
     printf '%s\t0\t0\t0\t-\t-\t-\t0\t0\n' "$rid"; continue
   fi
-  sums=$(measure $ours)
+  sums=$(measure "${ours[@]}")
   read -r tag media text unk av <<<"${sums##*$'\n'}" || tag=""
   # COBs only while the branches leave room for a verdict. Past text_ceil they cannot change
   # it, and checking op signatures is most of the cost of a repo with thousands of ops.
   if [ "$tag" = "=" ] && [ "$text" -lt "$text_ceil" ] && [ "${#cobs[@]}" -gt 0 ]; then
     ops=$(delegate_ops "$d" "$work" "${cobs[@]}")
     case $'\n'$ops$'\n' in (*$'\n'torn$'\n'*) echo "$rid" >&4; continue ;; esac
-    sums=$(measure $ours $ops)
+    sums=$(measure "${ours[@]}" $ops)
     read -r tag media text unk av <<<"${sums##*$'\n'}" || tag=""
   fi
   # measure prints "=" last, so anything else means it died part-way. A fragment is no
@@ -4398,12 +4512,12 @@ for d; do
   # once. Listed only where a verdict could still fire. A failed listing leaves the repo
   # unjudged, since a missed name condemns. "-" means not listed.
   src=0; build=0; others=-; readmes=-; tipmedia=-
-  if [ "$text" -lt "$text_ceil" ] && [ "$media" -ge "$media_min" ] && [ -n "${tips// /}" ]
+  if [ "$text" -lt "$text_ceil" ] && [ "$media" -ge "$media_min" ] && [ "${#tips[@]}" -gt 0 ]
   then
     # Each distinct tree is listed once, since delegates mostly hold the same branches. -z, or
     # ls-tree quotes a non-ASCII name and "café/main.py" ends in a quote. Streamed into awk, as
     # a thousand releases of one big tree list it a thousand times.
-    trees=$(GIT_DIR="$d" git rev-parse $tips 2>/dev/null) || { echo "$rid" >&4; continue; }
+    trees=$(GIT_DIR="$d" git rev-parse "${tips[@]}" 2>/dev/null) || { echo "$rid" >&4; continue; }
     printf '%s\n' "$held" | cut -f1,3 > "$work/media-oids"
     # A line is "<mode> <type> <oid>", a tab, and the path; "!" is a tree that did not list.
     read -r src build others readmes tipmedia < <(
@@ -4526,9 +4640,10 @@ if [ -s "$tmp/deny-oid-list" ]; then
   cat > "$tmp/copy.sh" <<COPY
 #!/usr/bin/env bash
 set -o pipefail
-$(declare -f read_delegates delegate_branches is_media is_archive)
+$(declare -f refs_read claimed_in read_delegates delegate_branches is_media is_archive)
 ids='$tmp/deny-oid-list'
 max_refs=$MEDIA_MAX_REFS
+max_ref_bytes=$MAX_REF_BYTES
 min_bytes=$COPY_MIN_BYTES
 COPY
   cat >> "$tmp/copy.sh" <<'COPY'
@@ -4573,7 +4688,9 @@ for d; do
   # --count stops one past rule F's cap, keeping a 152k-ref repo out of a variable. Over it,
   # the repo goes unjudged as in rule F.
   allrefs=$(GIT_DIR="$d" git for-each-ref --count=$(( max_refs + 1 )) \
-              --format='%(refname)' 2>/dev/null) || { echo "$rid" >&4; continue; }
+              --format='%(refname)' 2>/dev/null | head -c "$max_ref_bytes"
+            exit "${PIPESTATUS[0]}") || { echo "$rid" >&4; continue; }
+  [ "${#allrefs}" -lt $((max_ref_bytes - 1)) ] || { echo "$rid" >&4; continue; }
   [ "$(wc -l <<<"$allrefs")" -le "$max_refs" ] || { echo "$rid" >&4; continue; }
   read_delegates "$d"
   ours=$(delegate_branches <<<"$allrefs")
@@ -4786,11 +4903,14 @@ fi
 if rule_on G; then
   cat > "$tmp/peer.sh" <<PEER
 #!/usr/bin/env bash
-$(declare -f read_delegates)
+$(declare -f refs_read claimed_in read_delegates)
 media_exts='$MEDIA_EXTS'
 max_refs=$MEDIA_MAX_REFS
+max_ref_bytes=$MAX_REF_BYTES
 PEER
   cat >> "$tmp/peer.sh" <<'PEER'
+# Any part of a pipeline that dies leaves the repo unfinished, never a smaller total.
+set -o pipefail
 # Prints "<oid> <bytes> <path>" for every blob reachable from the refs in $2 but not from any
 # in $3 (newline-separated). Passed on stdin, since a widely replicated repo has thousands of
 # refs and argv has a size limit. `^ref` is rev-list's "not this one".
@@ -4821,36 +4941,42 @@ split_bytes() {
     END { printf "= %.0f %.0f\n", media, other }'
 }
 # Judges one repo. Returns 0 once it has printed all it has to say (possibly nothing), and
-# non-zero on a torn git listing, so the caller leaves the repo unanswered.
+# non-zero when git or a helper died, so the caller leaves the repo unanswered. A "u" row says the
+# repo was not judged by its peers' refs, so none of them got credit for text there.
 walk_repo() {
-  local d=$1 rid=$2 dids nid allrefs ref own strangers combined media_here mine
+  local d=$1 rid=$2 rc=0 dids nid allrefs ref own strangers combined media_here mine nids
   local refs=()
   # refs/rad/id is written only after the node verifies the identity's signatures, so a
   # stranger's push cannot make itself a delegate. Read before any skip, so a delegate's
   # protection does not depend on whether the repo is worth walking.
   read_delegates "$d"
   # Every row carries the rid in field 2, the one field the run cache reuses rows by.
-  if [ -z "$dids" ]; then printf 'u\t%s\n' "$rid"; return 0; fi
-  for nid in $dids; do printf 'd\t%s\t%s\n' "$rid" "$nid" || return 1; done
+  # A failed read is no answer, or the cache would keep it.
+  [ "$idstate" != failed ] || return 1
+  for nid in ${dids:-$claimed}; do printf 'd\t%s\t%s\n' "$rid" "$nid" || return 1; done
+  if [ -z "$dids" ]; then printf 'u\t%s\n' "$rid"; return; fi
   # --count stops one past the cap, keeping a 152k-ref repo out of a variable. It shares rule
   # F's MEDIA_MAX_REFS, since both pay the same cost of walking every peer's refs.
   allrefs=$(GIT_DIR="$d" git for-each-ref --count=$(( max_refs + 1 )) \
-              --format='%(refname)' 2>/dev/null) || return 1
-  mapfile -t refs <<<"$allrefs"
-  [ "${#refs[@]}" -le "$max_refs" ] || return 0
+              --format='%(refname)' 2>/dev/null | head -c "$max_ref_bytes"
+            exit "${PIPESTATUS[0]}") || rc=$?
+  [ "${#allrefs}" -lt $((max_ref_bytes - 1)) ] || { printf 'u\t%s\n' "$rid"; return; }
+  [ "$rc" = 0 ] || return 1
+  mapfile -t refs <<<"$allrefs" || return 1
+  [ "${#refs[@]}" -le "$max_refs" ] || { printf 'u\t%s\n' "$rid"; return; }
   # OWN is everything the delegates control, the exclusion set. Whole histories, since a wider
   # exclusion can only spare a peer.
   own=""; strangers=""; combined=""
   for ref in "${refs[@]}"; do
     case $ref in
-      refs/heads/*|refs/tags/*|refs/cobs/*|refs/rad/*) own="$own"$'\n'"$ref"; continue ;;
+      refs/heads/*|refs/tags/*|refs/cobs/*|refs/rad/*) own+=$'\n'"$ref"; continue ;;
       refs/namespaces/*) nid=${ref#refs/namespaces/}; nid=${nid%%/*} ;;
       *) continue ;;
     esac
     case " $dids " in
-      (*" $nid "*) own="$own"$'\n'"$ref" ;;
-      (*)          strangers="$strangers"$'\n'"$nid"$'\t'"$ref"
-                   combined="$combined"$'\n'"$ref" ;;
+      (*" $nid "*) own+=$'\n'"$ref" ;;
+      (*)          strangers+=$'\n'"$nid"$'\t'"$ref"
+                   combined+=$'\n'"$ref" ;;
     esac
   done
   [ -n "$strangers" ] || return 0
@@ -4858,19 +4984,21 @@ walk_repo() {
   # survives. A peer who only mirrors the repo lists nothing.
   only_in "$d" "$combined" "$own" > "$blobs" || return 1
   [ -s "$blobs" ] || return 0
-  media_here=$(split_bytes < "$blobs" | awk '$1 == "=" { print $2 }')
-  [ "${media_here:-0}" -gt 0 ] || return 0
+  media_here=$(split_bytes < "$blobs" | awk '$1 == "=" { print $2 }') || return 1
+  [ "$media_here" -gt 0 ] || return 0
   # Media is there, so list per peer to learn whose. A peer with nothing of its own costs one
   # walk that ends at the first shared commit.
-  for nid in $(cut -f1 <<<"${strangers#$'\n'}" | sort -u); do
-    mine=$(awk -F'\t' -v n="$nid" '$1 == n { print $2 }' <<<"${strangers#$'\n'}")
+  nids=$(cut -f1 <<<"${strangers#$'\n'}" | sort -u) || return 1
+  for nid in $nids; do
+    mine=$(awk -F'\t' -v n="$nid" '$1 == n { print $2 }' <<<"${strangers#$'\n'}") || return 1
     only_in "$d" "$mine" "$own" > "$blobs" || return 1
     # The workers share one file, so each row is flushed as one write. Cut in half, a row can
     # swallow the delegate row that clears a peer.
     split_bytes < "$blobs" \
       | awk -v nid="$nid" -v rid="$rid" '
           $1 == "b" { printf "b\t%s\t%s\t%s\t%s\n", rid, nid, $2, $3; fflush() }
-          $1 == "=" { printf "=\t%s\t%s\t%s\t%s\n", rid, nid, $2, $3; fflush() }'
+          $1 == "=" { printf "=\t%s\t%s\t%s\t%s\n", rid, nid, $2, $3; fflush() }' \
+      || return 1
   done
   return 0
 }
@@ -4896,27 +5024,6 @@ PEER
   # Reused rows go back beside the fresh ones, because the verdict is corpus-wide: a peer's
   # spread counts across all storage, and a delegate row in any repo clears that peer.
   cache_reuse "peer" 2 peer >> "$tmp/peer"
-  # A delegate row lost to a dead worker, or inside a row that is not whole, could be the one
-  # that clears a peer. So then no repo counts as answered: the rule names nobody, and the next
-  # run reads them all again. A repo whose listing fails has printed its delegates already. A
-  # "u" row is no answer where the activity scan did read delegates (its field 7). A check has
-  # no rows for the repos it does not judge.
-  norows=/dev/null; [ "$CMD" != check-mine ] || norows=$tmp/cached-peer
-  if ! why=$(awk -F'\t' -v norows="$norows" -v keys="$tmp/keys" -v lives="$tmp/lives" '
-        FILENAME == norows { skip[$1] = 1; next }
-        FILENAME == keys   { if (!($1 in skip)) want[$1] = 1; next }
-        FILENAME == lives  { if ($7 != "") known[$1] = 1; next }
-        $1 == "u" && NF == 2 { if (!($2 in known)) delete want[$2]; next }
-        $1 == "d" && NF == 3 { delete want[$2]; next }
-        $1 == "x" && NF == 2 { next }
-        NF == 5 && $5 ~ /^[0-9]+$/ && (($1 == "b" && $4 ~ /^[0-9a-f]+$/) ||
-                                       ($1 == "=" && $4 ~ /^[0-9]+$/)) { next }
-        { gsub(/[^ -~]/, " "); print "a row is not whole: " substr($0, 1, 200); bad = 1; exit }
-        END { if (!bad) for (rid in want) { print "no delegates read for some repo, such as " rid; bad = 1; break }
-              exit bad }' "$norows" "$tmp/keys" "$tmp/lives" "$tmp/peer"); then
-    echo "# WARN the parasite-peer rule (G) names no peer this run: ${why:-its check failed}." >&2
-    : > "$tmp/peer"
-  fi
   cache_save  "peer" "$tmp/peer"
   # Only the end-of-repo marker counts as an answer, since delegate rows print before the walk
   # and would count a repo whose worker died mid-walk.
@@ -4927,13 +5034,12 @@ fi
 # A repo we could not fully read has an untrustworthy size and age, so it leaves the plan.
 # find and du name the failing path; its component after $STORAGE/ is the rid. Unlike matching
 # a rid pattern, that is exact for any rid length and literal where the path holds glob chars.
-# find and du write a message in parts, so two workers' can share a line, which may name two.
+# Only the first path on a line counts, because a ref's name can spell another repo's path.
 while IFS= read -r line; do
-  while [[ $line == *"$STORAGE/"* ]]; do
-    line=${line#*"$STORAGE/"}
-    rid=${line%%/*}; rid=${rid%%\'*}        # first component, minus find/du's closing quote
-    case "$rid" in ?*) printf '%s\n' "$rid" ;; esac
-  done
+  rid=${line#*"$STORAGE/"}
+  [ "$rid" = "$line" ] && continue          # this error is not about a repo dir
+  rid=${rid%%/*}; rid=${rid%%\'*}           # first component, minus find/du's closing quote
+  case "$rid" in ?*) printf '%s\n' "$rid" ;; esac
 done < "$scanerr" | sort -u > "$tmp/scanfail"
 nscanerr=$(wc -l < "$scanerr"); nscanfail=$(wc -l < "$tmp/scanfail")
 if [ "$nscanerr" -gt 0 ]; then
@@ -5129,17 +5235,16 @@ done < "$tmp/copies"
 # checking the signature threshold).
 : > "$tmp/parasites"; nunknown=0
 if rule_on G && [ -s "$tmp/peer" ]; then
-  nunknown=$(awk -F'\t' '$1 == "u"' "$tmp/peer" | sort -u | wc -l)
   awk -F'\t' -v k="$PARASITE_MIN_REPOS" -v minb="$PARASITE_MIN_BYTES" \
              -v maxt="$PARASITE_TEXT_MAX_BYTES" -v us="$OUR_NID" '
-      $1 == "d" { delegate[$3] = 1; next }
+      $1 == "d" && NF == 3 { delegate[$3] = 1; next }
       # One repo can list the same oid twice (two refs, one blob), so count each repo once.
-      $1 == "b" { if (!((($3 SUBSEP $4) SUBSEP $2) in pair)) {
+      $1 == "b" && NF == 5 { if (!((($3 SUBSEP $4) SUBSEP $2) in pair)) {
                     pair[($3 SUBSEP $4) SUBSEP $2] = 1; spread[$3 SUBSEP $4]++ }
                   next }
       # One row per peer and repo. A duplicate would double the byte totals of that peer,
       # which are two of the three bars an accusation must clear.
-      $1 == "=" { if (($3 SUBSEP $2) in seen) next
+      $1 == "=" && NF == 5 { if (($3 SUBSEP $2) in seen) next
                   seen[$3 SUBSEP $2] = 1
                   media[$3] += $4; other[$3] += $5
                   if ($4 > 0) repos[$3]++
@@ -5156,6 +5261,55 @@ if rule_on G && [ -s "$tmp/peer" ]; then
                  nid, widest[nid], repos[nid], media[nid], other[nid], worst[nid]
         }
       }' "$tmp/peer" | sort -k2,2nr > "$tmp/parasites"
+fi
+# Before anybody is named, every repo in storage is asked for its delegates again, one at a time,
+# because the scan above can miss a repo whose worker died. Most runs have nobody to name and
+# skip this. A repo that does not read could be the one that clears a peer, so then the rule
+# names nobody. One without a readable identity by nature clears nobody and is counted, and a
+# headless one clears whoever may be its delegate. A name with a dot is the node's own leftover.
+if [ -s "$tmp/parasites" ]; then
+  declare -A SUSPECT=()
+  while IFS=$'\t' read -r nid _; do SUSPECT[$nid]=1; done < "$tmp/parasites"
+  unread=""
+  find "$STORAGE" -mindepth 1 -maxdepth 1 -type d -name 'z*' ! -name '*.*' -print0 \
+    > "$tmp/peer-dirs" 2>/dev/null || unread="$STORAGE cannot be listed"
+  while [ -z "$unread" ] && [ "${#SUSPECT[@]}" -gt 0 ] && IFS= read -r -d '' d; do
+    read_delegates "$d"
+    case $idstate in
+      ok)     for nid in $dids; do unset "SUSPECT[$nid]"; done ;;
+      headless) for nid in $claimed; do unset "SUSPECT[$nid]"; done ;;
+      failed) [ ! -d "$d" ] || unread="the identity of rad:${d##*/} cannot be read" ;;
+      *)      nunknown=$((nunknown + 1)) ;;
+    esac
+  done < "$tmp/peer-dirs"
+  # A peer with refs in a repo the scan did not judge may have text there, which would clear it.
+  unjudged=0; unjudged_in=""
+  if [ -z "$unread" ] && [ "${#SUSPECT[@]}" -gt 0 ] && [ "$CMD" != check-mine ]; then
+    tr '\0' '\n' < "$tmp/peer-dirs" | sed 's|.*/||' \
+      | awk -F'\t' 'FILENAME == ARGV[1] { if ($1 == "x") done[$2] = 1
+                                         if ($1 == "u") not_judged[$2] = 1; next }
+                    !($1 in done) || ($1 in not_judged)' "$tmp/peer" - > "$tmp/peer-unjudged"
+    while [ -z "$unread" ] && IFS= read -r rid; do
+      for nid in "${!SUSPECT[@]}"; do
+        held=$(GIT_DIR="$STORAGE/$rid" git for-each-ref --count=1 --format=x \
+                 "refs/namespaces/$nid/" 2>/dev/null) \
+          || { [ ! -d "$STORAGE/$rid" ] || unread="the refs of rad:$rid cannot be read"; continue; }
+        [ -n "$held" ] || continue
+        unset "SUSPECT[$nid]"; unjudged=$((unjudged + 1)); unjudged_in=${unjudged_in:-$rid}
+      done
+    done < "$tmp/peer-unjudged"
+  fi
+  if [ -n "$unread" ]; then
+    echo "# WARN the parasite-peer rule (G) names no peer this run: $unread." >&2
+    SUSPECT=()
+  elif [ "$unjudged" -gt 0 ]; then
+    echo "# WARN the parasite-peer rule (G) leaves out $(count "$unjudged" peer peers) with refs" \
+         "in a repo it could not judge, as rad:$unjudged_in." >&2
+  fi
+  while IFS= read -r row; do
+    [ -z "${SUSPECT[${row%%$'\t'*}]:-}" ] || printf '%s\n' "$row"
+  done < "$tmp/parasites" > "$tmp/parasites.new"
+  mv "$tmp/parasites.new" "$tmp/parasites"
 fi
 nparasite=$(wc -l < "$tmp/parasites")
 
@@ -5192,13 +5346,31 @@ if rule_on H; then
   # identities are not among them, so signing refs in an operation's repo cannot shield it.
   { cat "$tmp/pinned" "$tmp/own" "$tmp/kept"
     awk -F'\t' '$2 == "ours" { print $1 }' "$tmp/unlisted"; } | sort -u > "$tmp/vouched"
-  { awk -F'\t' 'FILENAME == ARGV[1] { vouched[$1] = 1; next }
-                ($1 in vouched) { n = split($7, d, ",")
-                                  for (i = 1; i <= n; i++) print d[i] }' \
-      "$tmp/vouched" "$tmp/lives"
-    cat "$tmp/kept-nids"
+  # Read from each repo itself, because the activity scan can miss one whose worker died. The
+  # rule counts and spares by that scan as well, so when it missed a repo or could not read one,
+  # or a repo that vouches does not read here, it names nobody.
+  hunread=$(tr '\0' '\n' < "$tmp/life-dirs" | sed 's|.*/||' \
+    | awk -F'\t' 'FILENAME == ARGV[1] { have[$1] = 1; next }
+                  !($1 in have) && /^z[^.]*$/ && !n++ { print }' "$tmp/lives" -)
+  # Only a z name without a dot is a repo id.
+  hunread=${hunread:-$(grep -m 1 '^z[^.]*$' "$tmp/life-unread")} || true
+  : > "$tmp/vouched-nids"
+  if [ "$CMD" != check-mine ]; then
+    while IFS= read -r rid; do
+      { [ -n "$rid" ] && [ -d "$STORAGE/$rid" ]; } || continue
+      read_delegates "$STORAGE/$rid"
+      case $idstate in
+        ok)   printf '%s\n' "$dids" | tr ' ' '\n' ;;
+        none) ;;
+        *)    hunread=${hunread:-$rid} ;;
+      esac
+    done < "$tmp/vouched" > "$tmp/vouched-nids"
+  fi
+  { cat "$tmp/vouched-nids" "$tmp/kept-nids"
     echo "$OUR_NID"; } | sort -u > "$tmp/malware-vouched"
-  sort -u "$tmp/malware-vouched" "$tmp/deny-nids" > "$tmp/malware-skip"
+  # Whoever may be the delegate of a headless repo is not named either. Only skipped, not vouched
+  # for, because anybody can have a namespace there.
+  cat "$tmp/malware-vouched" "$tmp/deny-nids" "$tmp"/headless.d/* | sort -u > "$tmp/malware-skip"
   if [ "$CMD" = check-mine ]; then : > "$tmp/malware-vouched"; : > "$tmp/malware-skip"; fi
   # The founder of each matching repo: the delegate in its first identity revision whose key
   # signed that commit. Any cloner can be added as a co-delegate and signs refs of their own,
@@ -5246,7 +5418,7 @@ if rule_on H; then
       | awk '/^$/ { exit }
              /^gpgsig -----BEGIN SSH SIGNATURE-----$/ { sig = ""; insig = 1; next }
              insig && /^ -----END SSH SIGNATURE-----$/ { insig = 0; next }
-             insig { sig = sig substr($0, 2) }
+             insig && length(sig) + length($0) <= 1024 { sig = sig substr($0, 2) }
              END { printf "%s", sig }' \
       | base64 -d > "$tmp/founder/sshsig" 2>/dev/null || true
     tail -c 64 "$tmp/founder/sshsig" > "$tmp/founder/sig"
@@ -5345,6 +5517,11 @@ if rule_on H; then
     }' "$tmp/malware-skip" "$tmp/malware-words" "$tmp/malware-founders" \
       "$tmp/malware-root-words" "$tmp/lives" \
     | sort -t$'\t' -k1,1 -k4,4 > "$tmp/malware"
+  if [ -n "$hunread" ] && [ -s "$tmp/malware" ]; then
+    echo "# WARN the malware rule (H) names no identity this run: rad:$hunread" \
+         "is oversized or cannot be read." >&2
+    : > "$tmp/malware"
+  fi
 fi
 nmalware=$(cut -f1 "$tmp/malware" | sort -u | wc -l)
 # Under MALWARE_PRUNE=1 a named identity is treated as a deny-list did:key: line would be.

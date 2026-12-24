@@ -647,6 +647,15 @@ lift_script(){
   grep -q "^UNDO_LIFT=\"$LIFTONE:" "$ROOT/lifted" || { echo "ABORT: cannot set UNDO_LIFT" >&2; exit 3; }
   SCRIPT=$ROOT/lifted
 }
+# Commits the identity document on stdin to ref $2 of repo $1.
+put_id(){
+  local blob tree d="$STORAGE/$1"
+  blob=$(git --git-dir="$d" hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tradicle.json\n' "$blob" | git --git-dir="$d" mktree)
+  tree=$(printf '040000 tree %s\tembeds\n' "$tree" | git --git-dir="$d" mktree)
+  git --git-dir="$d" update-ref "$2" \
+    "$(git --git-dir="$d" -c user.name=a -c user.email=a@b commit-tree -m id "$tree")"
+}
 # One past applied run, as the ratchet reads it: an audit log and its history.log line.
 # $1 = which run (1-9, oldest first), then any of "reason:count" for what it pruned,
 # "held:<rule>" for a rule it held back, "rules:<letters>" for the rules it ran with.
@@ -1641,20 +1650,127 @@ gplan=$(cutrun cache-1)
   && ok "a delegate row written while another worker writes a long result stays whole" \
   || no "two workers' rows ran into each other under rule G"
 gplan=$(RSP_CUT_ALWAYS=1 cutrun cache-2)
-{ [ -e "$cutrow/between" ] && grep -q 'names no peer this run: a row is not whole' <<<"$gplan" \
-    && ! grep -q '^# REVIEW .* parasite' <<<"$gplan" && [ -e "$cutrow/cache-2/keys-peer" ] \
-    && [ ! -s "$cutrow/cache-2/keys-peer" ]; } \
-  && ok "a row cut in half makes rule G name nobody and save no answer" \
-  || no "rule G judged peers on a row cut in half, or saved it for the next run"
-rm "$cutrow/awk" "$cutrow/git"; cp "$HERE/cut-row-shim" "$cutrow/mktemp"
-dead=$(cutrun cache-3)
-rm "$cutrow/mktemp"; cp "$HERE/cut-row-shim" "$cutrow/git"
-gplan=$(RSP_CUT_DEAD=1 cutrun cache-4)
-unread='names no peer this run: no delegates read for some repo, such as zparaown'
-{ grep -q "$unread" <<<"$dead" && grep -q "$unread" <<<"$gplan" \
-    && ! grep -q '^# REVIEW .* parasite' <<<"$dead$gplan"; } \
-  && ok "a worker or git that dies before a delegate is read makes rule G name nobody" \
-  || no "rule G judged peers without the delegates of a repo it never read"
+{ [ -e "$cutrow/between" ] && grep -q "$PARA" <<<"$gplan" && ! grep -q "$CONTRIB" <<<"$gplan"; } \
+  && ok "a row cut in half gets no delegate named" \
+  || no "rule G named a delegate, or missed a parasite, on a row cut in half"
+rm "$cutrow/awk"; cp "$HERE/cut-row-shim" "$cutrow/mktemp"
+# On a big seed a lost batch stays under the blind-scan limit, so it is off here.
+gplan=$(MAX_SCAN_FAIL_PCT=100 RSP_CUT_DEAD=scans cutrun cache-3)
+{ grep -q "$PARA" <<<"$gplan" && ! grep -q "$CONTRIB" <<<"$gplan" \
+    && [ -e "$cutrow/killed" ]; } \
+  && ok "a delegate is not named when the scans lose its repo" \
+  || no "rule G named a delegate whose repo both scans lost"
+rm "$cutrow/mktemp"
+gplan=$(RSP_CUT_DEAD=always cutrun cache-4)
+{ grep -q 'names no peer this run: the identity of rad:zparaown cannot be read' <<<"$gplan" \
+    && ! grep -q '^# REVIEW .* parasite' <<<"$gplan"; } \
+  && ok "a repo whose delegates cannot be read makes rule G name nobody, and is named" \
+  || no "rule G judged peers without the delegates of a repo it could not read"
+# git calls the identity missing in each of these, though the repo has one.
+gdir="$STORAGE/zparaown"; idblob=$(git --git-dir="$gdir" rev-parse refs/rad/id:embeds/radicle.json)
+unread_g(){ gplan=$(MAX_SCAN_FAIL_PCT=100 RULES=G CACHE_DIR="$cutrow/$1" "$SCRIPT" 2>&1)
+            grep -q 'names no peer this run: the identity of rad:zparaown cannot' <<<"$gplan" \
+              && ! grep -q '^# REVIEW .* parasite' <<<"$gplan"; }
+mv "$gdir/objects/${idblob:0:2}/${idblob:2}" "$ROOT/idblob"
+unread_g cache-6 && ok "a repo that lost its identity document makes rule G name nobody" \
+  || no "rule G took a repo that lost its identity document for one without an identity"
+mv "$ROOT/idblob" "$gdir/objects/${idblob:0:2}/${idblob:2}"
+# G still judges, with the parasite named and nobody else.
+only_para(){ gplan=$(RULES=G CACHE_DIR="$cutrow/$1" "$SCRIPT" 2>&1)
+             grep -q "^# REVIEW 1 parasite" <<<"$gplan" && grep -q "$PARA" <<<"$gplan"; }
+# An identity ref that is gone: a peer's copy of the document names the delegate, beside more
+# documents than are read, and then the delegate only has a namespace.
+idref=$(git --git-dir="$gdir" rev-parse refs/rad/id)
+git --git-dir="$gdir" update-ref -d refs/rad/id
+git --git-dir="$gdir" update-ref "refs/namespaces/$STRANGER_NID/refs/rad/id" "$idref"
+for i in 1 2 3 4 5 6; do
+  { echo "$i"; head -c 1000000 /dev/zero | tr '\0' a; } | put_id zparaown "refs/namespaces/zbig$i/refs/rad/id"
+done
+only_para cache-7 && ok "a repo without its own identity spares the delegate a peer's copy names" \
+  || no "rule G named the delegate of a repo without its own identity, or judged nobody"
+for i in 1 2 3 4 5 6; do git --git-dir="$gdir" update-ref -d "refs/namespaces/zbig$i/refs/rad/id"; done
+git --git-dir="$gdir" update-ref -d "refs/namespaces/$STRANGER_NID/refs/rad/id"
+git --git-dir="$gdir" update-ref "refs/namespaces/$CONTRIB/refs/rad/sigrefs" "$idref"
+only_para cache-9 && ok "a repo without its own identity spares every peer with refs in it" \
+  || no "rule G named a peer of a repo without its own identity, or judged nobody"
+git --git-dir="$gdir" update-ref -d "refs/namespaces/$CONTRIB/refs/rad/sigrefs"
+# Documents Radicle takes and jq refuses, or that spell a key in another base.
+printf '{"x":"\\ud800","delegates":["did:key:%s"]}' "$CONTRIB" | put_id zparaown refs/rad/id
+cp -a "$gdir" "$STORAGE/zbase16"
+printf '{"delegates":["did:key:f00"]}' | put_id zbase16 refs/rad/id
+mkdir "$STORAGE/zparaown.tmp"
+only_para cache-10 && ok "an odd identity document or a leftover folder does not stop rule G" \
+  || no "rule G judged nobody, or named a delegate, over an unusual identity document"
+rm -rf "$STORAGE/zbase16" "$STORAGE/zparaown.tmp"
+git --git-dir="$gdir" update-ref refs/rad/id "$idref"
+if [ "$(id -u)" != 0 ]; then
+  chmod 0 "$gdir/refs/rad"
+  unread_g cache-8 && ok "a repo whose identity folder is closed makes rule G name nobody" \
+    || no "rule G took a repo whose identity folder is closed for one without an identity"
+  chmod 755 "$gdir/refs/rad"
+fi
+# The writer's text sits in one repo, where the parasite has nothing. The run dies there on a
+# helper, or finds more refs than it reads.
+cp -a "$STORAGE/zparaown" "$STORAGE/zparatxt"
+e_tree zparatxt 60 "refs/namespaces/$WRITER/refs/cobs/xyz.radicle.issue/ddd" \
+       "notes.md:8192" "own.mp4:20000:mp4"
+git --git-dir="$STORAGE/zpara1" update-ref -d "refs/namespaces/$WRITER/refs/cobs/xyz.radicle.issue/ddd"
+mkdir -p "$ROOT/dead"
+cat > "$ROOT/dead/awk" <<DEAD
+#!/bin/sh
+case "\$* \$(ps -o args= -p \$PPID)" in *"\$DEAD_AWK"*/zparatxt) kill -9 \$\$ ;; esac
+exec $(command -v awk) "\$@"
+DEAD
+chmod +x "$ROOT/dead/awk"
+left_out(){ only_para "$1" && grep -q '(G) leaves out 1 peer with refs .* as rad:zparatxt' <<<"$gplan"; }
+n=0
+for helper in "nid=$WRITER" "print \$2 }" "function known"; do
+  n=$((n + 1))
+  PATH="$ROOT/dead:$PATH" DEAD_AWK="$helper" left_out "dead-$n" \
+    && only_para "dead-$n" && ! grep -q 'leaves out' <<<"$gplan" \
+    && ok "a peer is not named on a repo whose reading died, and the next run reads it again ($n)" \
+    || no "rule G named a peer on part of a repo, or kept that part for the next run ($n)"
+done
+for i in {1..30}; do echo "create refs/namespaces/$STRANGER_NID/refs/heads/b$i $(git \
+  --git-dir="$STORAGE/zparatxt" rev-parse master)"; done \
+  | git --git-dir="$STORAGE/zparatxt" update-ref --stdin
+MEDIA_MAX_REFS=20 left_out refs-1 \
+  && ok "a peer is not named when a repo it wrote in has too many refs to judge" \
+  || no "rule G named a peer whose text sits in a repo with too many refs"
+git --git-dir="$STORAGE/zparatxt" pack-refs --all
+long=$(printf '%04000d' 0); tip=$(git --git-dir="$STORAGE/zparatxt" rev-parse master)
+for i in {1000..2100}; do echo "$tip refs/zz/$long$i"; done >> "$STORAGE/zparatxt/packed-refs"
+left_out refs-2 \
+  && ok "a repo with too many bytes of ref names is not judged, and its peers are left out" \
+  || no "rule G read ref names past its limit, or named a peer of that repo"
+rm -rf "$STORAGE/zparatxt"
+# An identity document over the size rad-prune reads. The memory limit is on each process of
+# the run, and JOBS=1 so no two are read at once.
+mv "$ROOT/aside/zjunk1" "$STORAGE/"
+cp -a "$STORAGE/zparaown" "$STORAGE/zhuge"
+{ printf 'commit refs/rad/id\ncommitter a <a@b> %s +0000\ndata 0\n' "$(date -d '60 days ago' +%s)"
+  printf 'M 100644 inline embeds/radicle.json\ndata 200000030\n{"delegates":["did:key:z1"],"'
+  head -c 200000000 /dev/zero | tr '\0' a; printf '"'; } \
+  | git --git-dir="$STORAGE/zhuge" -c core.bigFileThreshold=1m fast-import --quiet --force
+touch -d "10 days ago" "$STORAGE/zhuge"
+rm "$ROOT/dead/awk"
+cat > "$ROOT/dead/git" <<DEAD
+#!/bin/sh
+case "\$GIT_DIR" in */zhuge) echo "\$*" >> "$ROOT/dead/calls" ;; esac
+exec $(command -v git) "\$@"
+DEAD
+chmod +x "$ROOT/dead/git"
+gplan=$(ulimit -v 400000; PATH="$ROOT/dead:$PATH" JOBS=1 RULES=AG CACHE_DIR="$cutrow/cache-5" "$SCRIPT" 2>&1); rc=$?
+{ [ "$rc" = 0 ] && has "$gplan" zjunk1 && grep -q "$PARA" <<<"$gplan" \
+    && ! grep -q "$CONTRIB" <<<"$gplan" \
+    && grep -q 'WARN 1 repo(s) hold an identity document over 1 MiB .*: rad:zhuge$' <<<"$gplan" \
+    && grep -q '1 repo had an unreadable identity' <<<"$gplan"; } \
+  && ok "a repo whose identity is not read costs only itself, and is named" \
+  || no "a repo whose identity is not read took other repos' verdicts with it (rc=$rc)"
+{ grep -q 'cat-file --batch-check$' "$ROOT/dead/calls" \
+    && ! grep -qE 'cat-file (--batch|blob .*)$' "$ROOT/dead/calls"; } \
+  && ok "git is asked only for the size of a document that is not read" \
+  || no "git loaded a document over the size limit"
 unset PARASITE_MIN_REPOS PARASITE_MIN_BYTES PARASITE_TEXT_MAX_BYTES
 
 
@@ -1824,11 +1940,15 @@ plan=$(PATH="$ROOT/cutrefs:$PATH" DISK_AWARE=0 RULES=C run)
 # makes xargs return 123, which `set -e` turns into a silent exit. The dir is inside the
 # repo, so its refs stay readable and only the scan-error exclusion keeps ztwoyr3 out.
 mkdir -p "$STORAGE/ztwoyr3/unreadable" && chmod 000 "$STORAGE/ztwoyr3/unreadable"
+# The reflog folder of a ref whose name spells another repo's path, quotes included.
+oddref="$STORAGE/ztwoyr3/logs/refs/heads/x'"
+mkdir -p "$oddref$STORAGE/zjunk1/y" && chmod 000 "$oddref$STORAGE/zjunk1/y"
 # creating the subdir bumped mtime; keep it out of the freshness guard
 touch -d "10 days ago" "$STORAGE/ztwoyr3"
 # a high blind-scan limit, so this tests the per-repo exclusion, not the aggregate guard
 out=$(DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 MAX_SCAN_FAIL_PCT=50 "$SCRIPT" 2>&1); rc=$?
 chmod 755 "$STORAGE/ztwoyr3/unreadable"; rmdir "$STORAGE/ztwoyr3/unreadable"
+chmod 755 "$oddref$STORAGE/zjunk1/y"; rm -r "$oddref"
 { [ "$rc" = 0 ] && grep -q '# PLAN ' <<<"$out"; } \
   && ok "unreadable repo does not abort the scan" \
   || no "unreadable repo does not abort the scan (got exit $rc)"
@@ -1837,7 +1957,7 @@ grep -qE '^# WARN [0-9]+ scan error' <<<"$out" \
   || no "scan errors reported"
 { ! has "$out" "ztwoyr3" && has "$out" "zjunk1"; } \
   && ok "unreadable repo excluded from plan, others still planned" \
-  || no "unreadable repo excluded from plan"
+  || no "unreadable repo excluded from plan, or a repo its paths name with it"
 
 # Every heartwood repo's refs/rad/sigrefs points at a blob, which has no creatordate, so
 # `for-each-ref --sort=creatordate` lists it first with an empty date and its object id
@@ -3851,6 +3971,80 @@ rm -f "$RSP_HOME/.stub_block"; sed -i "/ $OPS\$/d" "$RSP_HOME/.stub_policy"
   || no "rule H planned a repo a vouched identity signed, or blocked its delegate (rc=$rc)"
 GIT_DIR="$STORAGE/zcode7" git update-ref -d "refs/namespaces/$PIN/refs/rad/sigrefs"
 set_delegate zcode7 "$OPS"
+# The operation's identity delegates the pinned repo here, so this seed vouches for it. The
+# scan or the whole run cannot read that repo, or the scan loses the row of a plain repo.
+pinid=$(GIT_DIR="$STORAGE/zpin6" git rev-parse refs/rad/id)
+set_delegate zpin6 "$OPS"
+mkdir -p "$ROOT/lost"
+cat > "$ROOT/lost/git" <<LOST
+#!/bin/sh
+case "\$GIT_DIR \$* \$(ps -o args= -p \$PPID)" in
+  */"\${LOST_REPO:-zpin6}"*"\${LOST_CMD:-cat-file}"*"\$LOST_IN"*) exit 137 ;;
+esac
+exec $(command -v git) "\$@"
+LOST
+cat > "$ROOT/lost/xargs" <<LOST
+#!/bin/sh
+case "\$*" in *life.sh*) $(command -v xargs) "\$@" | grep -v "^\${LOST_ROW:--}	"; exit ;; esac
+exec $(command -v xargs) "\$@"
+LOST
+chmod +x "$ROOT/lost"/*
+export MALWARE_PRUNE=1
+out=$(PATH="$ROOT/lost:$PATH" LOST_IN=/life.sh "$SCRIPT" 2>&1); lost=$(plan_h)
+{ [ -z "$lost" ] && ! grep -q "rad block $OPS" <<<"$out"; } \
+  && ok "a pinned repo the scan could not read still clears its delegates of rule H" \
+  || no "rule H planned the repos of a pinned repo's delegate: $lost"
+out=$(PATH="$ROOT/lost:$PATH" LOST_IN='' "$SCRIPT" 2>&1); lost=$(plan_h)
+{ [ -z "$lost" ] && grep -q '(H) names no identity this run: rad:zpin6 is' <<<"$out"; } \
+  && ok "a pinned repo that cannot be read makes rule H name nobody, and is named" \
+  || no "rule H judged without the delegates of a pinned repo: $lost"
+GIT_DIR="$STORAGE/zpin6" git update-ref refs/rad/id "$pinid"
+GIT_DIR="$STORAGE/zpin6" git update-ref -d "refs/namespaces/$OPS/refs/rad/sigrefs"
+touch -d "10 days ago" "$STORAGE/zpin6"
+out=$(PATH="$ROOT/lost:$PATH" LOST_IN=none LOST_ROW=zcode7 "$SCRIPT" 2>&1); lost=$(plan_h)
+{ [ -z "$lost" ] && grep -q '(H) names no identity this run: rad:zcode7 is' <<<"$out"; } \
+  && ok "a repo missing from the scan makes rule H name nobody, and is named" \
+  || no "rule H judged an identity on part of its repos: $lost"
+for cmd in cat-file for-each-ref; do
+  out=$(PATH="$ROOT/lost:$PATH" LOST_IN=/life.sh LOST_REPO=zcode7 LOST_CMD=$cmd "$SCRIPT" 2>&1)
+  lost=$(plan_h)
+  { [ -z "$lost" ] && grep -q '(H) names no identity this run: rad:zcode7 is' <<<"$out"; } \
+    && ok "a repo the scan could not read makes rule H name nobody, and is named (${cmd%% *})" \
+    || no "rule H judged without a repo the scan could not read (${cmd%% *}): $lost"
+done
+# Repos a stranger can put here: an identity document jq refuses, a malformed commit under a
+# namespace, no identity of its own, and a folder the node left behind.
+for r in zodd1 zodd2 zodd3; do cp -a "$STORAGE/zpoison9" "$STORAGE/$r"; set_delegate "$r" "$VIC"; done
+printf '{"x":"\\ud800","delegates":["did:key:%s"]}' "$VIC" | put_id zodd1 refs/rad/id
+git --git-dir="$STORAGE/zodd2" update-ref "refs/namespaces/$VIC/refs/heads/x" master
+printf 'nonsense\n' \
+  | git --git-dir="$STORAGE/zodd2" hash-object -t commit --literally -w --stdin \
+  > "$STORAGE/zodd2/refs/namespaces/$VIC/refs/heads/x"
+git --git-dir="$STORAGE/zodd3" update-ref "refs/namespaces/$VIC/refs/rad/id" refs/rad/id
+git --git-dir="$STORAGE/zodd3" update-ref -d refs/rad/id
+mkdir "$STORAGE/zodd4.tmp"
+touch -d "10 days ago" "$STORAGE"/zodd*
+out=$("$SCRIPT" 2>&1); lost=$(plan_h)
+{ [ "$lost" = "$want" ] && ! grep -q '(H) names no identity' <<<"$out"; } \
+  && ok "repos any peer can put on a seed do not stop rule H" \
+  || no "one repo stopped rule H: $lost"
+git --git-dir="$STORAGE/zodd3" update-ref "refs/namespaces/$OPS/refs/heads/x" master
+out=$("$SCRIPT" 2>&1); lost=$(plan_h)
+{ [ -z "$lost" ] && ! grep -q '(H) names no identity' <<<"$out"; } \
+  && ok "rule H does not name a peer of a repo without its own identity" \
+  || no "rule H named somebody who may be the delegate of a repo it cannot tell: $lost"
+rm -rf "$STORAGE"/zodd*
+GIT_DIR="$STORAGE/zpin6" git update-ref "refs/namespaces/$VIC/refs/rad/id" "$pinid"
+GIT_DIR="$STORAGE/zpin6" git update-ref -d refs/rad/id
+touch -d "10 days ago" "$STORAGE/zpin6"
+out=$("$SCRIPT" 2>&1); lost=$(plan_h)
+{ [ -z "$lost" ] && grep -q '(H) names no identity this run: rad:zpin6 is' <<<"$out"; } \
+  && ok "a pinned repo without its own identity makes rule H name nobody" \
+  || no "rule H judged without the delegates of a pinned repo that lost its identity: $lost"
+GIT_DIR="$STORAGE/zpin6" git update-ref refs/rad/id "$pinid"
+GIT_DIR="$STORAGE/zpin6" git update-ref -d "refs/namespaces/$VIC/refs/rad/id"
+touch -d "10 days ago" "$STORAGE/zpin6"
+unset MALWARE_PRUNE
 # A publisher's check names a repo of theirs that seeds list for review as possible malware.
 sed -i "s/^\($ROT3\t[^\t]*\t[^\t]*\t[^\t]*\t\)0/\11/" "$RSP_MANIFEST"
 out=$("$SCRIPT" check-mine 2>/dev/null); rc=$?

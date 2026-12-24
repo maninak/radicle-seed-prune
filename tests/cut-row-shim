@@ -4,8 +4,8 @@
 # rows for zpara1 is fed all its input, then held short of its end until zparaown's worker has
 # written its delegate row. So whatever awk still buffers comes out after that row.
 # RSP_CUT_ALWAYS=1 holds back all past byte 4000, however awk writes. As `mktemp`, it fails for
-# zparaown's worker, which then dies before it reads a repo. RSP_CUT_DEAD=1 kills the git that
-# reads zparaown's delegates instead.
+# zparaown's worker, which then dies before it reads a repo. RSP_CUT_DEAD=scans also kills the
+# activity scan's worker at zparaown, and RSP_CUT_DEAD=always every git that reads its delegates.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd); name=${0##*/}
 rest=""
@@ -27,10 +27,12 @@ if [ "$name" = awk ]; then
   esac
 elif [ "$name" = mktemp ]; then
   [[ $(ps -o args= -p "$PPID") != */peer.sh*/zparaown* ]] || exit 1
-elif [[ ${GIT_DIR:-} == */zparaown && $(ps -o args= -p "$PPID") == */peer.sh* ]]; then
-  case "$*" in
-    "cat-file blob refs/rad/id"*) [ "${RSP_CUT_DEAD:-0}" = 0 ] || exit 137; await half ;;
-    "for-each-ref --count"*)      : > "$RSP_CUT_DIR/between" ;;
+elif [[ ${GIT_DIR:-} == */zparaown ]]; then
+  case "${RSP_CUT_DEAD:-} $* $(ps -o args= -p "$PPID")" in
+    "always "*cat-file*)                       exit 137 ;;
+    "scans for-each-ref --sort"*/life.sh*)     : > "$RSP_CUT_DIR/killed"; kill -9 "$PPID" ;;
+    " "*cat-file*/peer.sh*)                    await half ;;
+    " for-each-ref --count"*/peer.sh*)         : > "$RSP_CUT_DIR/between" ;;
   esac
 fi
 exec "$real" "$@"
