@@ -5141,20 +5141,26 @@ else
 
   # What stays is not free space. This df shows 10 GB free and this du makes the copy 4 GB, so
   # the critical threshold of 12 GB sits between now and after the purge. Keeping the copy
-  # would empty the rest, so it goes, and zbar8, in its window, stays.
+  # would empty the rest, so it goes, and zbar8, in its window, stays. The du writes a row at a
+  # time, as the real one does, because the size walk's workers share one file.
   mv "$STORAGE/zbar8" "$Q/"; touch "$Q/zbar8"
   touch -d '40 days ago' "$Q/zbwid9"; mkdir "$ROOT/bigdu"
   printf '%s\n' '#!/usr/bin/env bash' \
-    "$(command -v du) \"\$@\" | awk -F'\t' -v OFS='\t' '\$2 ~ /quarantine.zbwid9\$/ { \$1 += 4e9 } 1'" \
+    "$(command -v du) \"\$@\" | awk -F'\t' -v OFS='\t' '\$2 ~ /quarantine.zbwid9\$/ { \$1 += 4e9 } { print; fflush() }'" \
     > "$ROOT/bigdu/du"
   printf '#!/bin/sh\necho h; echo "fake 97656250 87890625 9765625 90%% /"\n' > "$ROOT/bigdu/df"
   printf '#!/bin/sh\nexit 1\n' > "$ROOT/bigdu/findmnt"; chmod +x "$ROOT"/bigdu/*
   full=(PATH="$ROOT/bigdu:$PATH" DISK_AWARE=1 PRESSURE_RELAX_PCT=100 PRESSURE_RELAX_GB=999999 \
         PRESSURE_CRIT_PCT=100 PRESSURE_CRIT_GB=12 RULES=H)
-  env "${full[@]}" "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
+  out=$(env "${full[@]}" "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
   { [ "$(undo_state zbwid9)" = unblock-later ] && [ ! -e "$Q/zbwid9" ] && [ -d "$Q/zbar8" ]; } \
     && ok "on a full disk a copy past its window goes, and not one still in it" \
-    || no "a full disk kept a copy past its window or cost one still in it ($(undo_state zbwid9))"
+    || { no "a full disk kept a copy past its window or cost one still in it (rc=$rc)"
+         for copy in zbwid9 zbar8; do
+           age=$(stat -c %Y "$Q/$copy" 2>/dev/null) && age="kept, $(( ($(date +%s) - age) / 86400 ))d old"
+           echo "#   $copy: ${age:-gone} (window 7d, lift $(undo_state "$copy"))"
+         done
+         { grep '^# disk ' <<<"$out"; tail -n 3 <<<"$out"; } | sed 's/^/#   | /'; }
 
   # The scan can take hours. Space somebody freed meanwhile means the disk is full no more. This
   # df shows 90 GB free once du has started on the sizes.
