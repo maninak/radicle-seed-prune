@@ -163,28 +163,38 @@ dlg(){
   printf '%s' "$n"
   local i=${#n}; while [ "$i" -lt 45 ]; do printf x; i=$((i+1)); done
 }
-# Re-signs commit $1 of $GIT_DIR as a Radicle op: ed25519 over the 20-byte tree id, an SSH
-# signature under "gpgsig", the node id as email. Prints the new commit id. $2 and $3
-# sign with another key and its node id.
 hex(){ od -An -tx1 -v | tr -d ' \n'; }
 u32(){ printf '%08x' "$1"; }
 sshstr(){ local h; h=$(printf '%s' "$1" | hex); printf '%s%s' "$(u32 $(( ${#h} / 2 )))" "$h"; }
-sign_op(){
-  local c=$1 keyfile=${2:-$COB_KEY} nid=${3:-$COB_NID} w tree pub sig kblob sblob blob
-  w=$(mktemp -d -p "$ROOT")
-  tree=$(git rev-parse "$c^{tree}")
-  printf '%s' "$tree" | sed 's/../\\x&/g' | xargs -0 printf > "$w/msg"
-  openssl pkeyutl -sign -inkey "$keyfile" -rawin -in "$w/msg" -out "$w/sig"
-  pub=$(openssl pkey -in "$keyfile" -pubout -outform DER | hex); pub=${pub:24}
-  sig=$(hex < "$w/sig")
+# Prints the "gpgsig" header holding the signature of key file $1 over file $2.
+sig_header(){
+  local pub sig kblob sblob blob
+  pub=$(openssl pkey -in "$1" -pubout -outform DER | hex); pub=${pub:24}
+  openssl pkeyutl -sign -inkey "$1" -rawin -in "$2" -out "$2.sig"
+  sig=$(hex < "$2.sig")
   kblob="$(sshstr ssh-ed25519)$(u32 32)$pub"; sblob="$(sshstr ssh-ed25519)$(u32 64)$sig"
   blob="$(printf SSHSIG | hex)$(u32 1)$(u32 $(( ${#kblob} / 2 )))$kblob$(sshstr radicle)"
   blob="$blob$(u32 0)$(sshstr sha256)$(u32 $(( ${#sblob} / 2 )))$sblob"
-  { git cat-file commit "$c" | sed -n '/^$/q; s/ <[^>]*> / <op@'"$nid"'> /; p'
-    echo "gpgsig -----BEGIN SSH SIGNATURE-----"
-    printf '%s' "$blob" | sed 's/../\\x&/g' | xargs -0 printf | base64 -w 70 | sed 's/^/ /'
-    echo " -----END SSH SIGNATURE-----"
-    git cat-file commit "$c" | sed '1,/^$/d' | sed '1i\\'
+  echo "gpgsig -----BEGIN SSH SIGNATURE-----"
+  printf '%s' "$blob" | sed 's/../\\x&/g' | xargs -0 printf | base64 -w 70 | sed 's/^/ /'
+  echo " -----END SSH SIGNATURE-----"
+}
+# Re-signs commit $1 of $GIT_DIR as a Radicle op: ed25519 over the 20-byte tree id, an SSH
+# signature under "gpgsig", the node id as email. Prints the new commit id. $2 and $3
+# sign with another key and its node id. OP_FORM=1.11 writes the op as Radicle 1.11 does: the
+# did:key as email, and a signature over the unsigned commit ahead of the one over the tree.
+sign_op(){
+  local c=$1 keyfile=${2:-$COB_KEY} nid=${3:-$COB_NID} w email
+  email="op@$nid"; [ "${OP_FORM:-}" != 1.11 ] || email="did:key:$nid"
+  w=$(mktemp -d -p "$ROOT")
+  git rev-parse "$c^{tree}" | tr -d '\n' | sed 's/../\\x&/g' | xargs -0 printf > "$w/tree"
+  git cat-file commit "$c" | sed -n "/^\$/q; s/ <[^>]*> / <$email> /; p" > "$w/head"
+  { echo; git cat-file commit "$c" | sed '1,/^$/d'; } > "$w/body"
+  cat "$w/head" "$w/body" > "$w/unsigned"
+  { cat "$w/head"
+    [ "${OP_FORM:-}" != 1.11 ] || sig_header "$keyfile" "$w/unsigned"
+    sig_header "$keyfile" "$w/tree"
+    cat "$w/body"
   } > "$w/commit"
   git hash-object -t commit -w "$w/commit"
   rm -rf "$w"
@@ -1179,7 +1189,9 @@ plan=$(PATH="$tornawk:$PATH" run)
 # reply. Only a signature over the commit's own tree shows who made it.
 # zmediacob gains a branch whose tip is gone from the object store. What it held is
 # unknown, so the repo cannot be judged on what is left.
-# A stranger's branch at the newest op of zmediapast's issue must not hide the older clip.
+# A stranger's branch at the newest op of zmediapast's issue must not hide the older clip, nor
+# may an op with much text shield it that names the delegate but is signed by another key.
+# zmediacobm's issue is written again as Radicle 1.11 does, and its text still counts.
 build_fixture; assert_isolated
 d="$STORAGE/zmediapeer"
 ts=$(date -u -d "60 days ago" +%s)
@@ -1207,7 +1219,17 @@ rm -f "$STORAGE/zmediacob/objects/${gone:0:2}/${gone:2}"
 d="$STORAGE/zmediapast"
 GIT_DIR="$d" git update-ref "refs/namespaces/$STRANGER_NID/refs/heads/hide" \
   "refs/namespaces/$COB_NID/refs/cobs/xyz.radicle.issue/ccc"
+text=$(printf '100644 blob %s\t0\n' \
+         "$(head -c 60000 /dev/urandom | GIT_DIR="$d" git hash-object -w --stdin)" \
+       | GIT_DIR="$d" git mktree)
+c=$(GIT_DIR="$d" GIT_AUTHOR_DATE="@$ts +0000" GIT_COMMITTER_DATE="@$ts +0000" \
+      git -c user.name=a -c user.email=a@b commit-tree -m text "$text")
+GIT_DIR="$d" git update-ref refs/cobs/xyz.radicle.issue/fff \
+  "$(GIT_DIR="$d" OP_FORM=1.11 sign_op "$c" "$ROOT/keys/$(new_key).pem" "$COB_NID")"
 touch -d "10 days ago" "$d"
+issue=refs/namespaces/$COB_NID/refs/cobs/xyz.radicle.issue/aaa
+GIT_DIR="$STORAGE/zmediacobm" git update-ref -d "$issue"
+OP_FORM=1.11 e_tree zmediacobm 60 "$issue" "0:60000"
 # zmediaone gains a directory of small trees listing only 2^11 paths, but ones 11 KB
 # long, over MEDIA_TIP_BYTES in all.
 d="$STORAGE/zmediaone"
@@ -1224,8 +1246,11 @@ plan=$(run)
   && ok "a branch whose tip is gone leaves the repo unjudged, not judged on the rest" \
   || no "rule F judged a repo on the branches it could still read"
 grep -qE "^zmediapast .*media-dump" <<<"$plan" \
-  && ok "a stranger's branch cannot hide a delegate's issue ops from rule F" \
-  || no "a stranger's branch on an op hid the clip in the issue's history"
+  && ok "a stranger's branch or forged op cannot hide a delegate's issue ops from rule F" \
+  || no "a stranger's branch or forged op hid the clip in the issue's history"
+! has "$plan" "zmediacobm" \
+  && ok "the text of an issue Radicle 1.11 wrote counts as the repo's" \
+  || no "rule F did not count an issue Radicle 1.11 wrote, and judged its repo a dump"
 ! has "$plan" "zmediaone" \
   && ok "a repo whose tips list as too many paths is left unjudged" \
   || no "rule F judged a repo whose tree repeats itself into 22 MB of paths"
@@ -3581,7 +3606,8 @@ add_delegate(){
 }
 OPS=$(new_key); VIC=$(new_key); RES=$(new_key)
 FEW=$(new_key); THIN=$(new_key); ONE=$(new_key)
-NAME=c2-panel SIGNER=$OPS set_delegate zcode4 "$VIC" "$OPS"
+# zcode4 is created as Radicle 1.11 does it, so its founder counts only in that form.
+OP_FORM=1.11 NAME=c2-panel SIGNER=$OPS set_delegate zcode4 "$VIC" "$OPS"
 NAME=wallet_drainers SIGNER=$OPS set_delegate zcode6 "$VIC" "$OPS"
 for r in zcode4 zcode6; do
   GIT_DIR="$STORAGE/$r" git update-ref "refs/namespaces/$VIC/refs/rad/sigrefs" refs/rad/id
@@ -3837,6 +3863,27 @@ out=$("$SCRIPT" 2>&1); rc=$?
 GIT_DIR="$d" git update-ref -d "refs/namespaces/$OPS/refs/rad/sigrefs"
 GIT_DIR="$d" git update-ref refs/rad/id "$first"
 touch -d "10 days ago" "$d"
+# A listed key proves nothing by itself. The operation's two repos get a first revision with VIC's
+# signature blocks copied from another commit, so they name VIC's key over a tree VIC never signed.
+declare -A real_root=()
+for r in "$CODE4" "$CODE6"; do
+  d="$STORAGE/$r"; real_root[$r]=$(GIT_DIR="$d" git rev-parse refs/rad/id)
+  c=$(GIT_DIR="$d" git -c user.name=a -c user.email=a@b commit-tree -m other \
+        "$(GIT_DIR="$d" git mktree </dev/null)")
+  c=$(GIT_DIR="$d" OP_FORM=1.11 sign_op "$c" "$ROOT/keys/$VIC.pem" "$VIC")
+  c=$({ GIT_DIR="$d" git cat-file commit refs/rad/id | sed '/^gpgsig /,$d'
+        GIT_DIR="$d" git cat-file commit "$c" | sed -n '/^gpgsig /,/^$/p'
+        echo id; } | GIT_DIR="$d" git hash-object -t commit -w --stdin)
+  GIT_DIR="$d" git update-ref refs/rad/id "$c"; touch -d "10 days ago" "$d"
+done
+out=$("$SCRIPT" 2>&1); rc=$?
+for r in "$CODE4" "$CODE6"; do
+  GIT_DIR="$STORAGE/$r" git update-ref refs/rad/id "${real_root[$r]}"
+  touch -d "10 days ago" "$STORAGE/$r"
+done
+{ [ "$rc" = 0 ] && ! grep -qE "$VIC|$OPS" <<<"$out"; } \
+  && ok "a listed key whose signature is over another tree is no founder" \
+  || no "rule H named an identity on a signature that does not verify (rc=$rc)"
 # Any delegate can rename a repo, so a repo matches only on the words it used both when
 # created and now. REN created an admin panel and a c2 image loader, which a co-delegate
 # renamed to read like an operation's: three weak words survive, but no strong one. OP2

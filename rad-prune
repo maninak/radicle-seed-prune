@@ -937,9 +937,12 @@ rid_blob_hex() {
 # since one pointed at an op would hide it and everything before it. Nothing is verified until
 # the walk is known to be under the cap, so a repo over it costs no signature checks.
 # A delegate's COB ref also reaches strangers' ops, so each op's signature is checked. Anybody
-# can write any author line, so it only picks which key to check. A Radicle op carries
-# an ed25519 signature over its tree id, the last 64 bytes of an SSH signature block. A passing
-# check ties the tree to the delegate; the op's parents are not counted.
+# can write any author line, so it only picks which key to check. Its email is <alias@z...>, or
+# <did:key:z...> since Radicle 1.11. A Radicle op carries an ed25519 signature over its tree id,
+# the last 64 bytes of its last SSH signature block. Since 1.11 a block over the whole commit
+# comes before it, and heartwood rejects the other order. A passing check ties the tree to the
+# delegate; the op's parents are not counted. An op signed only over its commit, which 1.11
+# reads but never writes, is not counted. Revisit when a client writes one.
 delegate_ops() {
   local d=$1 w=$2 nid key tree sig; shift 2
   [ $# -gt 0 ] || return 0
@@ -964,7 +967,7 @@ delegate_ops() {
                      if (tree != "" && sig != "") ops[++k] = tree " " nid " " sig
                      tree = ""; nid = ""; sig = ""; insig = 0; next }
         /^tree /   { tree = $2; next }
-        /^author / { if (match($0, /@z[1-9A-HJ-NP-Za-km-z]+>/))
+        /^author / { if (match($0, /[@:]z[1-9A-HJ-NP-Za-km-z]+>/))
                        nid = substr($0, RSTART + 1, RLENGTH - 2)
                      next }
         /^gpgsig -----BEGIN SSH SIGNATURE-----$/ { insig = 1; next }
@@ -5206,10 +5209,15 @@ if rule_on H; then
     [ -n "$dids" ] && nchecked=$((nchecked+1))
     roottree=$(GIT_DIR="$d" git rev-parse "$root^{tree}") || continue
     unhex "$roottree" > "$tmp/founder/msg"
-    # The commit header's signature block. With none the file stays empty and no key matches.
-    GIT_DIR="$d" git cat-file commit "$root" | sed '/^$/q' \
-      | sed -n '/^gpgsig -----BEGIN SSH SIGNATURE-----$/,/^ -----END SSH SIGNATURE-----$/p' \
-      | sed '1d; $d' | tr -d ' \n' | base64 -d > "$tmp/founder/sshsig" 2>/dev/null || true
+    # The commit header's last signature block, the one over the tree (see delegate_ops). With
+    # none the file stays empty and no key matches.
+    GIT_DIR="$d" git cat-file commit "$root" \
+      | awk '/^$/ { exit }
+             /^gpgsig -----BEGIN SSH SIGNATURE-----$/ { sig = ""; insig = 1; next }
+             insig && /^ -----END SSH SIGNATURE-----$/ { insig = 0; next }
+             insig { sig = sig substr($0, 2) }
+             END { printf "%s", sig }' \
+      | base64 -d > "$tmp/founder/sshsig" 2>/dev/null || true
     tail -c 64 "$tmp/founder/sshsig" > "$tmp/founder/sig"
     # The SSH signature names its key. After "SSHSIG" and a version, at byte 10, come the key's
     # length (51), its type's length (11), "ssh-ed25519", 32, then the key. Only the listed
