@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.11.0] - 2026-12-25
 
 ### Changed
 
@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format is based on 
 ### Fixed
 
 - **The parasite-peer (G) and malware (H) rules no longer risk naming an innocent peer when part of a scan fails.** If you use `--block-peers`, upgrade before the next run. Then look at each peer on a `blocked-peer` line in the audit logs, and run `rad unfollow <nid>` for any that you know is innocent or that the rule [never names](./README.md#rule-g-parasite-peers).
-- **The parasite-peer rule (G) now counts what a peer wrote in every repo**, where it used to look only at repos that hold media, so a peer that posts one picture in many repos and writes elsewhere is no longer named.
+- **The parasite-peer rule (G) now counts what a peer wrote in every repo**, where it used to look only at repos that hold media, so a peer that posts one picture in many repos and writes elsewhere is no longer named. What a node signs by itself when it clones a repo no longer counts as writing, so the rule can also name peers it used to miss. If you use `--block-peers`, or `recommended` on NixOS, do a dry run after upgrading.
 - Reading identity documents is faster.
 - **Issues, patches and repos written by Radicle 1.11 are read correctly**, so a real project with a lot of media is no longer pruned as a dump. The malware rule (H) can now name identities it used to miss, so with `MALWARE_PRUNE=1`, or `recommended` on NixOS, do a dry run after upgrading.
 - **A storage directory that is a symlink is now scanned**, where every run used to say there was nothing to prune. If yours is one, do a dry run right after upgrading, because the next scheduled run will prune for the first time.
