@@ -29,7 +29,7 @@ git -C "$src" checkout -q "$tag" &&
 sudo install -m 755 "$src/rad-prune" /usr/local/bin/rad-prune
 ```
 
-Cloning ensures you're installing the unaltered script as signed by the repo's delegate, at the latest release the delegate tagged. Re-run these same lines later to install a newer version.
+This installs the latest release, signed by the repo's delegate. Run the same lines again to upgrade.
 
 Alternatively, fetch it over HTTPS and trust GitHub for the transfer:
 
@@ -42,7 +42,7 @@ rm rad-prune
 ### Requirements
 
 - `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, `flock`, glibc's `iconv` and coreutils on `PATH`.
-- OpenSSL 3 for the media (F) and malware (H) rules, and `gzip` for the media rule (F). `openssl version` shows which OpenSSL you have; Debian 12, Ubuntu 22.04 and later ship 3.
+- OpenSSL 3 for the media (F) and malware (H) rules, and `gzip` for the media rule (F). `openssl version` shows which OpenSSL you have. Debian 12, Ubuntu 22.04 and later ship 3.
 - Optional: `sqlite3`, to stop a node whose default seeding policy is `allow` announcing repos that were pruned ([more](#safety-and-recovery)), and to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
 - Optional: `btrfs-progs`, to read a btrfs quota on storage ([more](#disk-pressure)).
 
@@ -69,7 +69,7 @@ Settings go in `services.radicle.prune.environment`, for example `RULES = "BC";`
 
 ## Usage
 
-`rad prune` and `rad-prune` run the same script, so the examples below work either way.
+`rad prune` and `rad-prune` run the same script.
 
 ```sh
 rad prune                    # preview: print the plan, change nothing
@@ -83,9 +83,9 @@ rad prune check-mine         # which of your own public repos a seed would prune
 rad prune --version
 ```
 
-There is no `--dry-run` flag. Running with no flags is the dry run. `--apply` scans once, prints that same plan, asks `[y/N]` in a terminal, and just applies when there is nobody to ask (cron, a pipe). `--yes` answers every prompt a run asks, including the per-peer block prompt.
+`--apply` prints the plan and asks `[y/N]` in a terminal, but just applies when there is nobody to ask (cron, a pipe). `--yes` answers every prompt, including the per-peer block prompt.
 
-Every setting is an environment variable, as with `rad` itself:
+Every [setting](#configuration) is an environment variable:
 
 ```sh
 RAD_HOME=/var/lib/radicle rad prune          # a seed home that isn't yours
@@ -103,33 +103,29 @@ A dry run against a seed of 12,292 repos:
 
 *The same output as text: [example-run.txt](docs/example-run.txt)*
 
-`AGE(d)` is the age the matching rule measured: days since last activity for the junk-name (A), size (B) and stale (C) rules, days since creation for the spam-batch (D) and media (F) rules.
+`AGE(d)` is the age the matching rule measured ([how](#how-age-is-measured)). `NEAR` names the threshold a row met by less than `NEAR_PCT` (20%). Review those rows before `--apply`, and add any repo you want to keep to `keep.txt`.
 
-`NEAR` marks the close calls, the rows that met a rule's threshold by less than `NEAR_PCT` (20%) of it, and names that threshold, such as `age`. Review them before `--apply`, and add any you want to keep to `keep.txt`. `-` means the row was not close.
-
-The plan goes to stdout and everything else, progress included, to stderr, so `> plan.txt` keeps them apart. On a terminal the output is in colour. `NO_COLOR=1` turns colour off, and `FORCE_COLOR=1` turns colour on in a pipe or a file too.
+The plan goes to stdout and everything else to stderr. `NO_COLOR=1` turns colour off, and `FORCE_COLOR=1` turns it on in a pipe or a file.
 
 ### Exit codes
 
-| Code | Meaning                                                                                                                                                                                                                             |
-| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`  | Success, including a dry run, an `--apply` you declined at the prompt, and a `check-mine` that flagged nothing                                                                                                                      |
-| `1`  | Something went wrong, such as a missing command, a directory it cannot read or write, a repo it could not remove or restore, or a block it could not make or lift. The run says what                                                |
-| `2`  | Bad argument, or a setting with a bad value (the run names it)                                                                                                                                                                      |
-| `3`  | The plan tripped a runaway cap; nothing was pruned. Read it, then re-run with `--force`                                                                                                                                             |
+| Code | Meaning |
+| ---- | ------- |
+| `0`  | Success, including a dry run, an `--apply` you declined, and a `check-mine` that flagged nothing |
+| `1`  | Something went wrong. The run says what |
+| `2`  | Bad argument, or a setting with a bad value |
+| `3`  | The plan tripped a runaway cap, so nothing was pruned. Read it, then re-run with `--force` |
 | `4`  | A rule planned far more repos than usual, so the run skipped them and pruned the rest. Read the plan, then `--force` ([more](#safety-and-recovery)) |
-| `5`  | Refused to run, the run says what ([more](#safety-and-recovery)) |
-| `6`  | `check-mine` found a repo of yours that a seed running rad-prune would prune, or would list as possible malware                                                                                                                     |
+| `5`  | Refused to run. The run says why ([more](#safety-and-recovery)) |
+| `6`  | `check-mine` found a repo of yours that a seed running rad-prune would prune, or would list as possible malware |
 
 ## Checking your own repos
 
-`rad prune check-mine` lists which of your public repos a seed running rad-prune would prune or list as possible malware, why, and what to change. It changes nothing.
+`rad prune check-mine` judges every public repo you are a delegate of, however new. It lists those a seed running rad-prune would prune or list as possible malware, why, and what to change. It changes nothing.
 
 ![rad prune check-mine, in colour](docs/example-check-mine.svg)
 
 *The same output as text: [example-check-mine.txt](docs/example-check-mine.txt)*
-
-It judges every public repo on this node that you are a delegate of, however new, so you can run it as soon as you publish one.
 
 ## What gets pruned
 
@@ -149,55 +145,47 @@ A repo is pruned when a [rule](#rules) matches it, the [deny list](#deny-list) n
 
 ### Deny list
 
-Repos and identities you, or someone you trust, have already judged go in `$AUDIT_DIR/deny.txt`, one per line, with or without the `rad:` or `did:key:` prefix. `#` starts a comment. A list another operator shared with you works as is. To use several, concatenate them into this one file.
+List repos and identities to prune on sight in `$AUDIT_DIR/deny.txt`, one per line. `#` starts a comment.
 
 ```
 rad:z<rid>          # a repo: pruned and blocked, even before it arrives
 did:key:z6Mk<nid>   # an identity: blocked, and every repo it is a delegate of is pruned
 ```
 
-`--apply` prunes and blocks every repo and identity listed, regardless of age, size, seed count or an unfinished fetch. A repo that is also in the quarantine is blocked but not pruned until you delete one copy. An identity's patches and comments in repos it is not a delegate of get none of those repos pruned. An identity that is a delegate of a pinned, private, kept or your own repo is not blocked. Denied repos do not count toward the runaway caps or the hold-back, but a run the caps stop neither prunes nor blocks any of them.
+`--apply` prunes and blocks everything listed, whatever its age, size or seed count. A repo that is also in the quarantine is blocked but not pruned while both copies exist. An identity that is a delegate of a pinned, private, kept or your own repo is not blocked. Denied repos do not count toward the [runaway caps or the hold-back](#safety-and-recovery), but a run the caps stop neither prunes nor blocks any of them.
 
 Removing a line does not undo its blocks. Run `rad unseed <rid>` or `rad unfollow <nid>`.
 
 #### Copies of denied files
 
-Files from a leak or media dump you pruned can turn up again in other repos. List them in `$AUDIT_DIR/deny-files.tsv`, and every run plans the repos holding copies for pruning, as `denied-copy`. While the pruned repo is in the quarantine, this command lists its media files:
+To prune repos that hold copies of files from a leak or media dump you pruned, list the files in `$AUDIT_DIR/deny-files.tsv`. While the pruned repo is in the quarantine, this command lists its media files:
 
 ```sh
 rad prune quarantine files <rid> >> ~/.radicle/prune-audit/deny-files.tsv
 ```
 
-Each row is `<object id> <bytes or -> <source> [date]`, fields separated by spaces or tabs, and `#` starts a comment.
+Each row is `<object id> <bytes or -> <source> [date]`, separated by spaces or tabs. `#` starts a comment, and rows whose source is in `keep.txt` are ignored.
 
-A repo counts as a copy when listed images, video, audio or archives make up at least 5 MiB, and at least half the bytes, of its delegates' branches and tags, history included. Copies are pruned at any age or seed count, and no identity is blocked for one. Unlike repos the deny list names, copies count toward the runaway caps and the hold-back.
+A repo counts as a copy when listed images, video, audio or archives make up at least 5 MiB, and at least half the bytes, of its delegates' branches and tags, history included. Copies are pruned at any age or seed count as `denied-copy`, and no identity is blocked for one. Copies count toward the caps and the hold-back.
 
-List only the pruned repo's own files, since a row counts against every repo whose delegates' branches or tags hold that file. A file that a repo here held before the repos it is listed from counts against no repo. The run names the file and that repo. If that repo is a copy after all, add it to `deny.txt`. If the files are its own, drop their rows. Rows whose source is in `keep.txt` are ignored. A shared list's ids cannot be checked by reading them, so use one only from someone you trust.
+List only the pruned repo's own files, and use a shared list only from someone you trust, because a row counts against every repo whose delegates' branches or tags hold that file. A file that a repo here held before the repos it is listed from counts against no repo, and the run names the file and that repo. If that repo is a copy after all, add it to `deny.txt`. If the files are its own, drop their rows.
 
 ### Rules
 
-`RULES` selects which rules run. When it is not set, all of them run:
+`RULES` selects rules by letter, for example `RULES=BC`. When it is not set, every rule runs. The table below shows what each rule that prunes asks for. The parasite-peer rule (G) only names peers, those who use repos they are not a delegate of as file hosting ([more](#rule-g-parasite-peers)). The malware rule (H) names identities and single repos that look like a malware operation, and prunes only with `MALWARE_PRUNE=1` ([more](#rule-h-malware-operations)).
 
-- **A, junk-name**: prunes a repo with a disposable or random name.
-- **B, size**: prunes a giant that has gone quiet.
-- **C, stale**: prunes a repo that has been quiet for a long time.
-- **D, spam-batch**: prunes repos stamped out in a batch from one template.
-- **F, media**: prunes video, images or audio with no project around them.
-- **G, parasite-peer**: names peers who use repos they are not a delegate of as file hosting, and prunes nothing ([more](#rule-g-parasite-peers)).
-- **H, malware**: names identities and single repos that look like a malware operation, and by default prunes nothing ([more](#rule-h-malware-operations)).
+The size (B) and stale (C) rules prune only under [disk pressure](#disk-pressure), and the output header marks them `idle` until then. Leaving a rule out of `RULES` does not spare the repos it would have matched, since another rule can still prune them.
 
-The size (B) and stale (C) rules prune only under [disk pressure](#disk-pressure), and the run's output header marks them `idle` until then. Leaving a rule out of `RULES` does not spare the repos it would have matched, since another rule can still prune them. For example, the stale rule (C) can prune an old media dump while the media rule (F) is off.
+A **profile**, a repo that holds a user's name and picture, is skipped by the junk-name (A), stale (C) and media (F) rules while it is small, and by the spam-batch rule (D) if its name is also only digits or hex. The size (B) and malware (H) rules and the deny list judge every profile like any repo.
 
-The junk-name (A), stale (C) and media (F) rules skip a **profile** of up to 50 MiB on disk: a repo whose identity document has the payload `dev.radicle.actor`, which holds a user's name and picture and can stay in use for years without a change. A bigger one is judged like any repo, whoever pushed the data. The media rule (F) skips a profile only up to 4 MiB of media, counting what its delegates pushed or signed. The spam-batch rule (D) skips one whose name is only digits or hex, because profiles share one description and such names all look alike. The size (B) and malware (H) rules and the deny list judge every profile like any repo. A run prints how many repos have the payload or an identity document that could not be read, and how many of them those rules matched and skipped. Under disk pressure, the size (B) and stale (C) rules prune other repos for the space a skipped profile holds.
-
-A rule that prunes asks for **something about the repo**, and most also ask that it is old enough *and* that enough other nodes still hold it. Defaults shown.
+Besides what a repo looks like, most rules ask that it is old enough and that enough other nodes still hold it. Defaults shown.
 
 | Rule               | The repo looks like                                                                                    | Minimum age               | Other seeds              |
 | ------------------ | ------------------------------------------------------------------------------------------------------ | ------------------------- | ------------------------ |
 | **A, junk-name**   | a disposable *word* in the name (`test`, `tmp`, `old`, `demo`), unless its history starts more than 14 days before `rad init` | `JUNK_STALE_DAYS`, 30d    | ≥ `JUNK_MIN_SEEDS`, 1    |
 | **A, junk-id**     | the name is *nothing but* a random hex id (`0a1b2c3d4e5f`)                                             | `JUNK_STALE_DAYS`, 30d    | ≥ `JUNK_ID_MIN_SEEDS`, 0 |
 | **B, size**        | a giant: over `ABS_SIZE_FLOOR_MB` (500M) *and* in the top `REL_PCTL`% by size (P95)                    | `OUTLIER_STALE_DAYS`, 90d | ≥ `MIN_OTHER_SEEDS`, 3   |
-| **C, stale**       | nothing in particular; the catch-all for whatever the other rules missed                               | `STALE_YEARS_DAYS`, 730d  | ≥ `MIN_OTHER_SEEDS`, 3   |
+| **C, stale**       | whatever the other rules missed                               | `STALE_YEARS_DAYS`, 730d  | ≥ `MIN_OTHER_SEEDS`, 3   |
 | **D, spam-batch**  | one of a batch stamped out from one template ([more](#rule-d-spam-batches))                            | `SPAM_STALE_DAYS`, 7d     | ≥ `SPAM_MIN_SEEDS`, 0    |
 | **F, media-dump**  | video, images or audio with no project around them ([more](#rule-f-media-dumps))                       | `MEDIA_STALE_DAYS`, 7d    | ≥ `MEDIA_MIN_SEEDS`, 0   |
 | **F, media-ratio** | a great deal of images, video or audio beside one short file ([more](#rule-f-media-dumps))             | `MEDIA_STALE_DAYS`, 7d    | ≥ `MEDIA_MIN_SEEDS`, 0   |
@@ -206,21 +194,21 @@ A rule that prunes asks for **something about the repo**, and most also ask that
 
 #### How age is measured
 
-The junk-name (A), size (B) and stale (C) rules measure **last activity**. Activity is any signed change, however small: a commit, an issue, a comment, a reaction, a label. The tool uses the newest `creatordate` across every peer's refs.
+The junk-name (A), size (B) and stale (C) rules measure **last activity**: the newest signed change by any peer, be it a commit, an issue, a comment or a reaction.
 
-The spam-batch (D) and media (F) rules measure **creation** instead, because spam that comments on its own repos would reset a last-activity clock. Creation is the older of the repo's oldest ref date and the day this seed first saw it (`first-seen.tsv` in the [audit directory](#audit-trail)). A pusher controls the first date and cannot reach the second.
+The spam-batch (D) and media (F) rules measure **creation**: the older of the repo's oldest ref date and the day this seed first saw it.
 
 #### Verdicts that may delete the last copy we know of
 
-By default, `junk-id`, `spam-batch`, `media-dump`, `media-ratio` and `media-batch` prune a repo even when no other node seeds it. The seed count is only how many nodes this node has heard announce the repo, which is no proof a copy exists. These verdicts are why pruning [quarantines instead of deleting](#quarantine). To keep the last copy, set `JUNK_ID_MIN_SEEDS=1 SPAM_MIN_SEEDS=1 MEDIA_MIN_SEEDS=1`. `denied`, `denied-copy` and `malware-op` ignore seed counts.
+By default, `junk-id`, `spam-batch`, `media-dump`, `media-ratio` and `media-batch` prune a repo even when no other node seeds it. To keep the last copy, set `JUNK_ID_MIN_SEEDS=1 SPAM_MIN_SEEDS=1 MEDIA_MIN_SEEDS=1`. `denied`, `denied-copy` and `malware-op` ignore seed counts. A seed count is how many nodes this node has heard announce the repo, which is no proof a copy exists.
 
 #### Names that count as disposable
 
-`test`, `tmp`, `temp`, `scratch`, `playground`, `sandbox`, `demo`, `dummy`, `wip`, `trash`, `junk`, `old`, `throwaway`, `helloworld`, as whole words delimited by `-`, `_`, `.` or the ends of the name; plus `foo` / `bar` / `baz`, but only as an entire name. A space is not a delimiter: `test-old` matches, `The old man` does not. A name that is *nothing but* a random hex id of `JUNK_ID_MIN_LEN`+ characters counts too (`0a1b2c3d4e5f`); both a letter and a digit are required, so `12345678` and `facade` do not.
+`test`, `tmp`, `temp`, `scratch`, `playground`, `sandbox`, `demo`, `dummy`, `wip`, `trash`, `junk`, `old`, `throwaway` and `helloworld`, as whole words delimited by `-`, `_`, `.` or the ends of the name, and `foo`, `bar` and `baz` as an entire name. A random hex id is a whole name of `JUNK_ID_MIN_LEN` (8) or more hex characters with both a letter and a digit.
 
 ### Disk pressure
 
-The thresholds above are the **relaxed** values. As the disk fills, they tighten and the tool prunes more. They are at their loosest with 20% or 20 GB free, whichever is more (`PRESSURE_RELAX_PCT`, `PRESSURE_RELAX_GB`). On a disk under 250 GiB, the 20 GB default shrinks in proportion (a 30 GB disk gets 2 GB), so there 20% decides. They are at their tightest with 10% or 2 GB free, whichever is less (`PRESSURE_CRIT_PCT`, `PRESSURE_CRIT_GB`). In between, the pressure the output header prints rises from 0% to 100%, and each threshold moves in a straight line toward its aggressive value:
+The thresholds above are the relaxed values. As the disk fills, they tighten and the tool prunes more. They are at their loosest with 20% or 20 GB free, whichever is more (the relaxed threshold, `PRESSURE_RELAX_PCT`, `PRESSURE_RELAX_GB`), and at their tightest with 10% or 2 GB free, whichever is less (the critical threshold, `PRESSURE_CRIT_PCT`, `PRESSURE_CRIT_GB`). On a disk under 250 GiB, the 20 GB default shrinks in proportion, so there 20% decides. In between, each threshold moves in a straight line:
 
 | knob                 | relaxed (0%)    | aggressive (100%)  |
 | -------------------- | --------------- | ------------------ |
@@ -232,7 +220,7 @@ The thresholds above are the **relaxed** values. As the disk fills, they tighten
 | `REL_PCTL`           | 95              | 50                 |
 | `MIN_OTHER_SEEDS`    | 3               | 1                  |
 
-The run's output header prints the live pressure and the effective thresholds. Pressure is read once, at the start of a run, and counts the quarantine copies that run will purge as free.
+The output header prints the live pressure and the effective thresholds. Quarantine copies the run will purge count as free.
 
 Under pressure, the size (B) and stale (C) rules prune their biggest repos first and stop once free space would be `PRUNE_TARGET_MARGIN_PCT` (5% of the disk) above the relaxed threshold.
 
@@ -240,17 +228,13 @@ A btrfs quota on storage's subvolume counts as the disk (needs `btrfs-progs` and
 
 ## Safety and recovery
 
-- **Dry run by default.** Nothing is pruned, and nothing on the deny list is blocked, without `--apply`. A peer or identity that the parasite-peer (G) or malware (H) rule named is blocked only under `--block-peers`.
-- **Quarantine instead of deletion.** A pruned repo stays on disk for `QUARANTINE_DAYS` (7) and is restorable with one command ([details](#quarantine)).
-- **Minimum seed counts** keep the last copy we know of, [except where a verdict's floor is 0](#verdicts-that-may-delete-the-last-copy-we-know-of).
+- **Dry run by default.** Nothing is pruned, and nothing on the deny list is blocked, without `--apply`. A peer or identity a rule named is blocked only under `--block-peers`.
 - **Runaway caps** (`MAX_PRUNE_COUNT`, `MAX_PRUNE_GB`) abort a plan whose rules picked more than either cap. Only `--force` or a `y` at the prompt gets past them, so an unattended run stops even with `--yes`.
-- **A rule that suddenly plans far more repos than usual is skipped.** An unattended run skips the repos of a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. The other rules go ahead, and the run exits 4. Under disk pressure, the size (B) and stale (C) rules still prune their biggest repos up to that limit, which raises the limit over several runs. A dry run shows what would be skipped, and `--force` or a `y` at the prompt gets past it.
-- **Freshness guard** skips any repo whose storage directory was written within `FRESH_GUARD_DAYS` (2), which is what a fetch still arriving looks like.
-- **A repo that changes while a run scans or waits at the prompt stays.** That is a repo you add to `keep.txt`, one this node pushes to, or, for the junk-name (A), size (B) and stale (C) rules, one a peer pushes to. A repo that cannot be checked again stays too. The run names each one.
-- **Empty storage aborts.** When storage holds no repos but the last run left some there, or 0.10.1 or older ran last, the run stops with exit 5 before it purges anything, because the disk is probably not mounted. A run also stops, even with `--force`, when storage had repos at the start and has none when the run counts them. It stops only if storage is completely empty, so it misses an unmounted disk once the node has fetched a repo into the empty directory. If storage is meant to be empty, run `rad prune --force` once, without `--apply`. Until then `quarantine restore` puts nothing into empty storage either. If the quarantine still holds repos, `--apply` keeps stopping until you restore them or delete them by name with `quarantine delete <rid>...`.
-- **Blind scans abort.** When more than `MAX_SCAN_FAIL_PCT` (10%) of the repos in storage cannot be read, the run stops with exit 5 instead of printing a small plan.
-- **The tool lifts only blocks it made**, at most once per repo, except a repo pruned by the size (B) or stale (C) rule, which may come back on a push from its delegates ([more](#blocks-the-tool-lifts-on-its-own)).
-- **Audit log** records every prune, every block and every lifted block, with the evidence behind it.
+- **Hold-back.** An unattended run skips the repos of a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. The other rules go ahead, and the run exits 4. Under disk pressure, the size (B) and stale (C) rules still prune their biggest repos up to that limit. `--force` or a `y` at the prompt gets past it.
+- **Freshness guard.** A repo whose storage directory was written within `FRESH_GUARD_DAYS` (2) is skipped, since a fetch may still be arriving.
+- **A repo that changes while a run scans or waits at the prompt stays.** That is a repo you add to `keep.txt`, one this node pushes to, or, for the junk-name (A), size (B) and stale (C) rules, one a peer pushes to.
+- **Empty storage stops the run** with exit 5 if the last run left repos there, because the disk is probably not mounted. Once the node has fetched a repo into the empty directory, a run no longer notices the missing disk. If storage is meant to be empty, run `rad prune --force` once, without `--apply`. If the quarantine still holds repos, `--apply` keeps stopping until you restore them or delete them with `quarantine delete <rid>...`.
+- **Unreadable repos stop the run** with exit 5 when more than `MAX_SCAN_FAIL_PCT` (10%) of the repos in storage cannot be read.
 
 For each selected repo, in this order:
 
@@ -260,17 +244,11 @@ rad block  <rid>                              # set an explicit block, so defaul
 mv <storage>/<rid> <audit>/quarantine/<rid>   # out of storage, still on disk
 ```
 
-The node keeps running during a prune. After a large first run, `sudo systemctl restart radicle-node` clears a stale "inventory announce limit" warning; `--restart-node` runs that restart for you, if the run has the rights to. Each `--apply` run also takes the pruned repos off the list the node announces to its peers.
+The node keeps running during a prune. After a large first run, `sudo systemctl restart radicle-node` clears a stale "inventory announce limit" warning. `--restart-node` runs that for you, if the run has the rights to. Each `--apply` run also takes the pruned repos off the list the node announces to its peers.
 
 ### Quarantine
 
-A pruned repo moves to `$AUDIT_DIR/quarantine/<rid>` instead of being deleted, and can be restored for `QUARANTINE_DAYS` (7) days. After that, the next `--apply` run that goes ahead (past the runaway caps and the prompt) deletes it for good, even if that run prunes nothing itself. At or under the critical free-space threshold, such a run empties the whole quarantine if that gives storage room. A quarantine on another disk, or outside a full quota on storage, keeps its copies. No `--apply` run, `quarantine purge` or `quarantine delete --all` deletes a quarantined repo that is listed in `keep.txt` ([more](#blocks-the-tool-lifts-on-its-own)) or that is also in storage, even at the critical threshold. `quarantine delete <rid>` does. When storage shows no repo at all, for example because its disk is not mounted, those three stop with an error. A repo that is both in storage and in the quarantine is left out of the plan, and each run names it. `QUARANTINE=0` deletes outright and keeps nothing.
-
-To keep the quarantine on another disk, make `quarantine` a symlink to a directory on that disk, not a mount point or a link to one, so an `--apply` run stops when the disk is missing.
-
-The window goes by this machine's clock, so a wrong clock can end it early. On overlayfs and similar, a move can go file by file, so a run that is killed can leave parts of a repo in both places. So can a repo that changes while it moves to another disk. Both copies are kept and each run names them.
-
-Deleting a quarantined repo by hand (`rm -rf`) is safe at any time and only costs the ability to restore it, unless storage holds a copy of it too. Then keep both, since either may be half a repo or lack newer commits.
+A pruned repo moves to `$AUDIT_DIR/quarantine/<rid>` and can be restored for `QUARANTINE_DAYS` (7) days. After that, the next `--apply` run that goes ahead deletes it for good, even if that run prunes nothing itself. At the [critical free-space threshold](#disk-pressure), such a run empties the whole quarantine if that gives storage room. The window goes by this machine's clock, so a wrong clock can end it early. `QUARANTINE=0` deletes outright and keeps nothing.
 
 ```sh
 rad prune quarantine list             # what is held, and for how long
@@ -280,29 +258,25 @@ rad prune quarantine purge            # delete whatever is past its window
 rad prune quarantine files <rid>      # its images, video, audio and archives, as deny-files.tsv rows
 ```
 
-`restore` moves the repo back into storage, clears the block, re-seeds it, and adds it to the keep list, `$AUDIT_DIR/keep.txt`, so the next run leaves it alone. The keep list is one repo id per line, editable by hand. No rule and no deny list prunes a repo listed there.
+`restore` also clears the block, re-seeds the repo and adds it to `$AUDIT_DIR/keep.txt`, which you can edit yourself.
+
+Only `quarantine delete <rid>` deletes a quarantined repo that is in `keep.txt` or also in storage. A repo in both places is left out of the plan, and each run names it. Keep both copies, since either may be half a repo or lack newer commits.
+
+To keep the quarantine on another disk, make `quarantine` a symlink to a directory on that disk, not a mount point or a link to one, so an `--apply` run stops when the disk is missing.
 
 ### Undoing a prune
 
-Within the quarantine window:
-
-```sh
-rad prune quarantine restore <rid>
-```
-
-After the window the local copy is gone, and the repo is re-fetchable as long as other nodes still hold it. Two commands, in this order:
+Within the quarantine window, run `rad prune quarantine restore <rid>`. After that window, the repo is re-fetchable as long as other nodes still hold it. `rad seed` on its own leaves it blocked, even though it prints a success line, so run both of these, in this order:
 
 ```sh
 rad unseed <rid>
 rad seed  <rid>
 ```
 
-`rad seed` on its own leaves a blocked repo blocked, even though it prints a success line. `rad unseed` drops the block.
+To bring back every repo a given run pruned, except denied repos and those already blocked before that run:
 
 ```sh
-# every repo a given run pruned, from that run's audit log, except denied repos and those that
-# were already blocked before that run. If the awk part prints nothing, there is none, or the run
-# could not list the node's blocks and so counted every repo as already blocked.
+# if the awk part prints nothing, there is none, or the run could not list the node's blocks
 awk -F'\t' '/^# (was-blocked|not-pruned): / {split($0, w, " "); skip[w[3]] = 1}
   !/^#/ && $1 !~ /^blocked-/ && $5 !~ /^denied/ {rid["rad:"$1] = 1}
   END {for (r in rid) if (!(r in skip)) print r}' \
@@ -312,42 +286,34 @@ awk -F'\t' '/^# (was-blocked|not-pruned): / {split($0, w, " "); skip[w[3]] = 1}
 
 ### Blocks the tool lifts on its own
 
-Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts a block rad-prune made when any of these holds:
+Pruning blocks a repo so the node does not fetch it back. An `--apply` run lifts a block rad-prune made when:
 
-- A later rad-prune release withdrew the verdict that pruned the repo (`UNDO_CHANGED` in the script). A deleted repo bigger than the size limit that release set for the verdict stays blocked.
-- One of the repo's delegates announced new refs for it after it was pruned for inactivity (`junk-name`, `junk-id`, `size-outlier`, `stale`). If the audit log of the run that last pruned the repo recorded no delegates for it, any node announcing refs of its own counts. A node `deny.txt` names never counts. Needs `sqlite3`. This node forgets announcements after two weeks by default, so a run more than two weeks after the one before can miss some.
-- The verdict that pruned the repo is a known mistake (`UNDO_PARDON` or `UNDO_LIFT` in the script).
-- The repo is still in the quarantine and is in `keep.txt`. rad-prune also seeds it again, and this lift does not count against `UNDO_MAX_COUNT` or `UNDO_MAX_GB`.
-- rad-prune blocked the repo but could not remove it, and the repo is now kept, pinned, private or your own, or a later release withdrew its verdict or lists it as a known mistake. It stays in storage, so this lift ignores the limits below and the critical free-space threshold.
+- one of the repo's delegates pushed to it after it was pruned for inactivity (`junk-name`, `junk-id`, `size-outlier`, `stale`). This needs `sqlite3` and a run at least every two weeks, because the node forgets announcements after that by default.
+- a later release withdrew the verdict that pruned it, or lists it as a known mistake.
+- it is still in the quarantine and you add it to `keep.txt`.
 
-A repo still in the quarantine goes back into storage, and a later run judges it. A deleted one is judged once this node fetches it again. Under a default seeding policy of `allow`, the node seeds both and fetches a deleted one by itself. A quarantined copy that a run failed to bring back, or left for a later run, gets a new window. A run that cannot read the block list, an audit log, `deny.txt` or `node.db` purges none past their window. At the critical free-space threshold, both are purged all the same, unless deleting them gives storage no room. If a run is killed just after it moves a repo back because of a push, the repo stays in storage, blocked, and no later run lifts that block for the push. Run `rad unseed <rid>`, then `rad seed <rid>`.
+A repo still in the quarantine goes back into storage. A node whose default seeding policy is `allow` fetches a deleted one again by itself.
 
-A run lifts a block at most once per repo, and never one the audit log records as blocked before the prune. The exception is a repo the size (B) or stale (C) rule pruned again after a lift. A push from one of its delegates lifts it every time, once there is room for it. Unless the repo is in the quarantine and in `keep.txt`, it also never lifts the block on a repo:
+A run never lifts a block that was there before the prune, or one on a repo the deny list pruned or names, by its id or by a delegate on record. It lifts a block at most once per repo, except that a delegate's push always brings back a repo the size (B) or stale (C) rule pruned, once there is room for it.
 
-- that the deny list pruned, or that `deny.txt` names by its id;
-- one of whose delegates `deny.txt` names, when the audit log or the quarantined copy names the delegates;
-- that is pinned, private or your own, unless a failed removal left it in storage.
-
-A run lifts the block on at most `UNDO_MAX_COUNT` (200) deleted repos, and `UNDO_MAX_GB` (10) GiB of them as measured when they were pruned. While free space is at or under the critical threshold ([more](#disk-pressure)), it lifts none. `last-run/unprune-plan.tsv` lists each block a run plans to lift, and why. `UNDO=0` turns the lifting off.
+At the critical free-space threshold, a run brings no pruned repo back. `last-run/unprune-plan.tsv` lists each block a run plans to lift, and why. The [`UNDO` settings](#configuration) limit the lifting or turn it off.
 
 ## Configuration
-
-Every setting is an environment variable. Defaults shown.
 
 **Which rules run**
 
 | Variable | Default   | Meaning                                                                                       |
 | -------- | --------- | --------------------------------------------------------------------------------------------- |
-| `RULES`  | `ABCDFGH` | The rules that run; a letter absent from it means that rule neither scans nor plans anything |
+| `RULES`  | `ABCDFGH` | The rules that run |
 
-`RULES=`, set but empty, means no rules at all, not the default set.
+`RULES=`, set but empty, means no rules at all.
 
 **Where it runs**
 
 | Variable     | Default                       | Meaning                                                                        |
 | ------------ | ----------------------------- | ------------------------------------------------------------------------------ |
 | `RAD`        | `rad`                         | The rad binary to call                                                         |
-| `RAD_HOME`   | `rad path`, else `~/.radicle` | Radicle home to operate on; `STORAGE`, `CONFIG` and `AUDIT_DIR` derive from it |
+| `RAD_HOME`   | `rad path`, else `~/.radicle` | Radicle home to operate on. `STORAGE`, `CONFIG` and `AUDIT_DIR` derive from it |
 | `SERVICE`    | `radicle-node`                | systemd unit used by `--restart-node`                                          |
 | `JOBS`       | `cores-1`                     | Parallel workers for the scan                                                  |
 | `AUDIT_DIR`  | `$RAD_HOME/prune-audit`       | Where the audit logs, the creation-date ledger and the quarantine are written  |
@@ -358,8 +324,8 @@ Every setting is an environment variable. Defaults shown.
 | Rule | Variable              | Default   | Meaning                                                                 |
 | ---- | --------------------- | --------- | ----------------------------------------------------------------------- |
 | A    | `JUNK_STALE_DAYS`     | `30`      | Staleness required                                                      |
-| A    | `JUNK_MIN_SEEDS`      | `1`       | Other seeds for the *word* branch; keeps the last copy we know of       |
-| A    | `JUNK_ID_MIN_SEEDS`   | `0`       | Other seeds for the *random-id* branch; `0` may prune the last copy     |
+| A    | `JUNK_MIN_SEEDS`      | `1`       | Other seeds for the *word* branch. Keeps the last copy we know of       |
+| A    | `JUNK_ID_MIN_SEEDS`   | `0`       | Other seeds for the *random-id* branch. `0` may prune the last copy     |
 | A    | `JUNK_ID_MIN_LEN`     | `8`       | Length at which an all-hex name counts as a random id (`0` disables it) |
 | B    | `ABS_SIZE_FLOOR_MB`   | `500`     | Absolute size floor                                                     |
 | B    | `REL_PCTL`            | `95`      | Size percentile, across all repos on the seed                           |
@@ -370,17 +336,17 @@ Every setting is an environment variable. Defaults shown.
 | D    | `SPAM_DESC_AGREE_PCT` | `80`      | Share of that batch that must share one description                    |
 | D    | `SPAM_REQUIRE_ID`     | `1`       | Demand a random id in at least one name (`0` is looser)                  |
 | D    | `SPAM_STALE_DAYS`     | `7`       | Age since creation                                                      |
-| D    | `SPAM_MIN_SEEDS`      | `0`       | Other seeds required; `0` may prune the last copy we know of            |
+| D    | `SPAM_MIN_SEEDS`      | `0`       | Other seeds required. `0` may prune the last copy we know of            |
 | F    | `MEDIA_MIN_BYTES`     | `262144`  | Media bytes below which a repo is not worth judging                     |
 | F    | `MEDIA_TEXT_MAX_BYTES`| `2048`    | Everything that is not media, added up, must stay under this            |
 | F    | `MEDIA_STALE_DAYS`    | `7`       | Age since creation                                                      |
-| F    | `MEDIA_MIN_SEEDS`     | `0`       | Other seeds required; `0` may prune the last copy we know of            |
+| F    | `MEDIA_MIN_SEEDS`     | `0`       | Other seeds required. `0` may prune the last copy we know of            |
 | F    | `MEDIA_MIN_BATCH`     | `5`       | Repos holding one media file, byte for byte, to call it a media batch      |
 | F    | `MEDIA_TEXT_CEIL_BYTES`| `65536`  | `media-batch`'s budget for everything that is not media                 |
-| F    | `MEDIA_RATIO_MIN_BYTES`| `6291456` | Images, video and audio `media-ratio` needs (6 MiB); `999999999999` turns it off |
-| F    | `MEDIA_MAX_REFS`      | `10000`   | Refs above which a repo is too costly to read, so it goes unjudged      |
+| F    | `MEDIA_RATIO_MIN_BYTES`| `6291456` | Images, video and audio `media-ratio` needs (6 MiB). `999999999999` turns it off |
+| F    | `MEDIA_MAX_REFS`      | `10000`   | Refs above which a repo goes unjudged      |
 | F    | `MEDIA_MAX_OPS`       | `20000`   | Issue and patch ops above which a repo goes unjudged, a patch's own commits included |
-| F    | `MEDIA_EXTS`          | images, video, audio, archives | `\|`-separated extensions judged as media; one you add counts as image, video or audio, never as an archive, for `media-ratio` |
+| F    | `MEDIA_EXTS`          | images, video, audio, archives | `\|`-separated extensions judged as media. One you add never counts as an archive, so `media-ratio` can prune a repo that holds it |
 | G    | `PARASITE_MIN_REPOS`  | `10`      | Non-delegated repos one file of a peer's must reach, byte for byte      |
 | G    | `PARASITE_MIN_BYTES`  | `1048576` | Media bytes required across those repos (1 MiB)                         |
 | G    | `PARASITE_TEXT_MAX_BYTES` | `16384` | Text budget across the repos where the peer, or another non-delegate, pushed media |
@@ -396,7 +362,7 @@ Every setting is an environment variable. Defaults shown.
 | `MAX_PRUNE_COUNT`   | `1000`  | Runaway guard: abort over this many repos                                                                                                                   |
 | `MAX_PRUNE_GB`      | `80`    | Runaway guard: abort over this many whole GiB                                                                                                               |
 | `RATCHET_FACTOR`    | `3`     | Hold back a rule that plans over this multiple of its recent median                                                                                         |
-| `RATCHET_RUNS`      | `8`     | How many of a rule's recent applied runs its median is taken from, counting only runs in which it could prune. With fewer than 3 readable logs, or a value under 3, nothing is skipped|
+| `RATCHET_RUNS`      | `8`     | How many of a rule's recent applied runs its median is taken from. With fewer than 3, nothing is skipped|
 | `RATCHET_FLOOR`     | `20`    | A rule planning this many repos or fewer is never skipped                                                                                                   |
 | `MAX_SCAN_FAIL_PCT` | `10`    | Abort if more than this share of the repos in storage vanished, could not be read or had no readable refs                                                                                |
 
@@ -415,21 +381,21 @@ Every setting is an environment variable. Defaults shown.
 | `QUARANTINE`         | `1`     | Quarantine pruned repos instead of deleting (`0` deletes, with no way back) |
 | `QUARANTINE_DAYS`    | `7`     | Days a quarantined repo stays recoverable before a later run purges it     |
 | `KEEP_FILE`          | `$AUDIT_DIR/keep.txt` | Repos never pruned ([more](#quarantine))                   |
-| `CACHE`              | `1`     | Reuse what the media (F) and parasite-peer (G) rules, and the search for copies of denied files, read out of repos that have not changed (`0` reads everything, every run) |
-| `CACHE_DIR`          | `$AUDIT_DIR/cache` | Where that reading is kept                                      |
-| `PLAN_COLLAPSE_ROWS` | `20`    | When the plan holds at least this many `spam-batch` (or `media-batch`) repos, it shows them as one line |
+| `CACHE`              | `1`     | Reuse what earlier runs read out of repos that have not changed (`0` reads everything, every run) |
+| `CACHE_DIR`          | `$AUDIT_DIR/cache` | Where that is kept                                      |
+| `PLAN_COLLAPSE_ROWS` | `20`    | Show this many or more `spam-batch` (or `media-batch`) repos as one line |
 | `PLAN_FULL`          | `0`     | `1` lists every plan row and every evidence table entry, untruncated       |
-| `LOCK_WAIT`          | `120`   | Seconds an `--apply` or `--block-peers` run with no terminal waits for another run's lock before it aborts with exit 5; `0` aborts at once |
-| `NEAR_PCT`           | `20`    | A row's `NEAR` column names any threshold it cleared by less than this share of the threshold; `0` marks nothing |
-| `PROGRESS_SECS`      | `60`    | Seconds between progress lines when the output is not a terminal (cron, a log file); `0` turns off all progress reporting |
+| `LOCK_WAIT`          | `120`   | Seconds an `--apply` or `--block-peers` run with no terminal waits for another run's lock before it aborts with exit 5. `0` aborts at once |
+| `NEAR_PCT`           | `20`    | `NEAR` names any threshold a row cleared by less than this share of it. `0` marks nothing |
+| `PROGRESS_SECS`      | `60`    | Seconds between progress lines when the output is not a terminal. `0` turns off all progress reporting |
 
 **Disk pressure** ([what it does](#disk-pressure))
 
 | Variable                                   | Default     | Meaning                                          |
 | ------------------------------------------ | ----------- | ------------------------------------------------ |
-| `DISK_AWARE`                               | `1`         | `0` turns off [disk pressure](#disk-pressure) and every check of free space: thresholds keep their relaxed values as the disk fills, and the size (B) and stale (C) rules prune at any free space |
-| `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above the larger of these free: no pressure. The GB default is smaller on a disk under 250 GiB ([more](#disk-pressure)) |
-| `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At/below `min()` of these: full pressure         |
+| `DISK_AWARE`                               | `1`         | `0` turns off every check of free space: thresholds stay relaxed, and the size (B) and stale (C) rules prune at any free space |
+| `PRESSURE_RELAX_PCT` / `PRESSURE_RELAX_GB` | `20` / `20` | At or above the larger of these free: no pressure. The GB default is smaller on a disk under 250 GiB |
+| `PRESSURE_CRIT_PCT` / `PRESSURE_CRIT_GB`   | `10` / `2`  | At or below the smaller of these free: full pressure         |
 | `STORAGE_LIMIT_GB`                         | unset       | Treat storage's disk as this many GB, for a quota `df` does not show. Use the quota's hard limit, minus what else counts against it. Storage and its quarantine over it stop the run (exit 2) |
 | `PRUNE_TARGET_MARGIN_PCT`                  | `5`         | How far above the relaxed threshold, in percent of the disk, the size (B) and stale (C) rules free space under pressure before they stop |
 | `*_AGG`, e.g. `STALE_YEARS_DAYS_AGG`       | per knob    | Full-pressure endpoint for each knob that scales (defaults in the script, next to the knob) |
@@ -441,11 +407,9 @@ ABS_SIZE_FLOOR_MB=1000 STALE_YEARS_DAYS=99999 rad prune
 
 ## Run it on a schedule
 
-After a reviewed first run, a daily cron keeps the seed trimmed. Weekly is too slow for a seed whose disk fills fast. Leaving out `--force` keeps both safety stops on: the runaway caps, and the stop on a rule that suddenly plans far more repos than usual.
+After a reviewed first run, a daily cron keeps the seed trimmed. Leave out `--force`, so the [runaway caps and the hold-back](#safety-and-recovery) stay on. On [NixOS](#nixos), the module's timer does this instead.
 
-On [NixOS](#nixos), the module's timer does this instead.
-
-Cron runs with a minimal environment, so `HOME` and `PATH` have to be spelled out. Substitute the user your node runs as:
+Substitute the user your node runs as:
 
 ```cron
 # /etc/cron.d/rad-prune  daily at 04:17
@@ -455,40 +419,18 @@ SHELL=/bin/sh
 
 Point `RAD_HOME` at the node's home instead if it does not live at `$HOME/.radicle`.
 
-To have the same job act on the parasite-peer rule (G) as well, add `--block-peers --yes`. That blocks every peer the rule names, with nobody reviewing it, so only do it once you have watched a few runs name nobody. With `MALWARE_PRUNE=1`, it also blocks each identity the malware rule (H) names, in the run that prunes its repos.
+Adding `--block-peers --yes` also blocks every peer the parasite-peer rule (G) names, with nobody reviewing it, so only do it once you have watched a few runs name nobody. With `MALWARE_PRUNE=1`, it also blocks each identity the malware rule (H) names, in the run that prunes its repos.
 
 ## Audit trail
 
-Anything this tool does is written to `$RAD_HOME/prune-audit/` (default `~/.radicle/prune-audit/`). A dry run writes the last run's evidence, the creation-date ledger and the scan cache; the rest is written only by a run that acts:
+Anything this tool does is written to `$RAD_HOME/prune-audit/` (default `~/.radicle/prune-audit/`). Its logs and tables open with `#` lines saying what they hold, so a script must skip lines starting with `#`.
 
-- **`prune-<UTC-timestamp>.log`**: one file per acting run, listing every repo it goes on to prune, written before any is removed, tab-separated (rid, size, other-seed count, last activity, reason, name, the date the matching rule measured, any threshold that repo only just cleared), plus peer and identity blocks made under `--block-peers` with the evidence behind each. `#` lines record each pruned repo's delegates (`# delegates:`), each pruned repo that was already blocked (`# was-blocked:`), each repo that left storage (`# pruned:`), each repo the run blocked but could not remove, or was about to bring back from the quarantine (`# prune-failed:`), each repo that stayed because it changed after the scan or its block failed, or that `quarantine restore` brought back later (`# not-pruned:`, and one the operator had blocked keeps that block), the identities each `malware-op` repo was pruned for (`# malware-op:`), each block the run lifted (`# unblocked:`), each lost block it put back (`# reblocked:`), and the run's exit code (`# exit`).
-- **`quarantine/<rid>`**: every pruned repo, held for `QUARANTINE_DAYS` ([more](#quarantine)).
-- **`keep.txt`**: repos never pruned ([more](#quarantine)).
-- **`deny.txt`**: repos and identities to prune and block on sight ([more](#deny-list)). The tool only reads it. The audit log names the entry each repo was pruned for on a `# denied:` line, and records each new block of an identity, or of a repo not yet fetched, on a `blocked-denied` line.
-- **`deny-files.tsv`**: files whose copies are pruned too ([more](#copies-of-denied-files)). The tool only reads it. The audit log says how much of each copy was listed files, and from which source, on a `# denied-copy:` line.
-- **`cache/`**: what the media (F) and parasite-peer (G) rules, and the search for copies of denied files, last read out of each repo. Safe to delete while no run is going. The next run reads everything again.
-- **`history.log`**: one line per applied run that went ahead with its plan: its totals, disk pressure, free space, and the name of its audit log. An unattended run reads the logs named here to learn what each rule usually prunes.
-- **`cron.log`**: with the cron recipe above, the full console output of every run.
-- **`first-seen.tsv`**: when this seed first saw each repo. The spam-batch (D) and media (F) rules read it as a repo's creation date, and the search for copies of denied files reads it to tell which repo held a listed file first. Written by every run, dry or not, except `rad prune check-mine`.
-- **`last-run/`**: what the last run decided and what it decided it on, untrimmed and tab-separated, whether or not that run acted. The terminal folds repetitive rows and cuts each evidence table to its top few; these files hold all of it. Replaced whole by the next run that gets far enough to write them, so check the dated `#` line at the top of each, which names the run that wrote it.
-  - `plan.tsv`: every repo the run planned to prune, one row each, same columns as the audit log above. It is the plan, not the outcome. An applying run's `prune-*.log` lists what that run went on to prune.
-  - `held.tsv`: every rule an unattended run would skip for planning far more repos than usual. Its repos are still listed in `plan.tsv`, since `--force` or a yes would prune them.
-  - `unprune-plan.tsv`: each block the run plans to [lift](#blocks-the-tool-lifts-on-its-own), holds for a later run, or leaves blocked, with why and whether the repo is quarantined, deleted or still in storage. It is the plan, not the outcome; the audit log's `# unblocked:` lines record each lift.
-  - `scan-errors.txt`: everything the run could not read.
-  - `storage.tsv`: how many repos the run left in storage. The next run reads it when storage turns up empty.
-  - `A-junk-name-kept-imports.tsv`: every junk-named repo the junk-name rule (A) kept because its history starts more than 14 days before its `rad init`.
-  - `D-spam-batch-templates.tsv`: every template of the spam-batch rule (D), with how many repos matched it.
-  - `F-media-kept-few-seeds.tsv`: every dump the media rule (F) found and kept because fewer than `MEDIA_MIN_SEEDS` other nodes seed it. Empty at the default of 0.
-  - `F-media-unjudged.tsv`: every repo the media rule (F) could not judge, with its size.
-  - `G-parasite-peers.tsv`: every peer the parasite-peer rule (G) accused, with the evidence each accusation rests on.
-  - `H-malware-identities.tsv`: every matching repo of every identity the malware rule (H) named, with the words it matched.
-  - `H-malware-repos.tsv`: every single repo the malware rule (H) named, with the words and the path or commit subject it matched.
-  - `H-malware-op-repos.tsv`: every repo in the plan as `malware-op`, with the named identities among its delegates.
-  - `deny-repos.tsv`: every repo pruned for the deny list, with the entry that named it: `listed`, or `delegate` and the identity.
-  - `deny-copies.tsv`: every copy of denied files in the plan, with how much of it is listed files and where they came from.
-  - `deny-copy-files.tsv`: every listed file each of those copies holds, by object id, with its bytes.
-
-The files in `last-run/`, each `prune-*.log`, `first-seen.tsv` and `history.log` open with a few `#` lines saying what they hold. `keep.txt` gets them only when `quarantine restore` creates it.
+- **`prune-<UTC-timestamp>.log`**: one per acting run, with every repo it goes on to prune, every block it makes or lifts, and the evidence. `# pruned:` lines name the repos that left storage, `# not-pruned:` those left alone or restored later, and `# prune-failed:` those blocked but not moved out.
+- **`last-run/`**: what the last run that got as far as a plan decided, dry or not, untrimmed. `plan.tsv` is the plan, `held.tsv` the rules an unattended run would skip, `scan-errors.txt` what could not be read, and `F-media-unjudged.tsv` the repos the media rule (F) could not judge. The rest hold each rule's evidence.
+- **`keep.txt`**, **`deny.txt`**, **`deny-files.tsv`**: your lists of what to [keep](#exclusions-never-touched-by-a-rule) and [prune](#deny-list).
+- **`history.log`**: one line of totals per applied run. An unattended run reads the logs named here to learn what each rule usually prunes.
+- **`first-seen.tsv`**: when this seed first saw each repo, which the spam-batch (D) and media (F) rules read as its creation date.
+- **`cache/`**: what earlier runs read out of each repo. Safe to delete while no run is going.
 
 ```sh
 tail ~/.radicle/prune-audit/history.log              # totals per run, newest last
@@ -498,33 +440,31 @@ grep -v '^#' ~/.radicle/prune-audit/last-run/plan.tsv | cut -f5 | sort | uniq -c
 
 ## Rule D: spam batches
 
-A **spam batch** is a batch of repos one script stamped out from a single template: the same name shape with a slot filled in, the same description with a number swapped.
+A **spam batch** is a batch of repos one script stamped out from a single template.
 
-The spam-batch rule (D) reads digit runs and random hex ids (6 or more hex characters with a letter and a digit) in names and descriptions as wildcards, so `example-2-3a9f81c2` reads as `example-*-*`. Repos whose names read the same way are a batch when there are at least `SPAM_MIN_BATCH` (5) of them, at least one of their names has a random id (`SPAM_REQUIRE_ID=0` drops this), and at least `SPAM_DESC_AGREE_PCT` (80%) of them share one non-empty description. Only the members with that description are pruned. The member this seed saw before the others is spared, so copies pushed later cannot get it pruned. When the earliest members arrived in the same run, none is spared.
+The spam-batch rule (D) reads digit runs and random hex ids in names and descriptions as wildcards, so `example-2-3a9f81c2` reads as `example-*-*`. Repos whose names read the same way are a batch when there are at least `SPAM_MIN_BATCH` (5) of them, at least one of their names has a random id (`SPAM_REQUIRE_ID=0` drops this), and at least `SPAM_DESC_AGREE_PCT` (80%) of them share one non-empty description. Only the members with that description are pruned. The member this seed saw before all the others is spared.
 
 ## Rule F: media dumps
 
 A **media dump** is a repo of video, images or audio with no project around it. Once a repo is older than `MEDIA_STALE_DAYS` (7d, since creation), the media rule (F) prunes it when it matches one of these verdicts:
 
-- `media-dump`: at least `MEDIA_MIN_BYTES` (256 KiB) of media, under `MEDIA_TEXT_MAX_BYTES` (2048 bytes) of anything else, and no source or build file (a `Makefile`, `Cargo.toml`, `package.json` and the like);
-- `media-ratio`: at least `MEDIA_RATIO_MIN_BYTES` (6 MiB) of images, video and audio at the tips of its branches and tags, with no other file there but at most one README, under 0.1% of that size in anything else, no archive, and no source or build file;
+- `media-dump`: at least `MEDIA_MIN_BYTES` (256 KiB) of media, under `MEDIA_TEXT_MAX_BYTES` (2048 bytes) of anything else, and no source or build file (a `Makefile`, `Cargo.toml`, `package.json` and the like).
+- `media-ratio`: at least `MEDIA_RATIO_MIN_BYTES` (6 MiB) of images, video and audio at the tips of its branches and tags, with no other file there but at most one README, under 0.1% of that size in anything else, no archive, and no source or build file.
 - `media-batch`: at least `MEDIA_MIN_BYTES` of media in files that `MEDIA_MIN_BATCH` (5) or more repos here hold byte for byte, and that this repo was not the first to hold. This repo and each repo counted toward those 5 must hold under `MEDIA_TEXT_CEIL_BYTES` (64 KiB) of anything but media, and this repo must have no build file.
 
-The first to hold a file is the repo this seed saw first. If copies arrived before the original, the earliest copy is spared and the original is pruned as one more copy. Add the original to `keep.txt` to spare it. Moving storage with `cp` or `rsync` can change which repo counts as first.
+The first to hold a file is the repo this seed saw first, so if a copy arrived before the original, the original is pruned. Add it to `keep.txt` to spare it. Moving storage with `cp` or `rsync` can change which repo counts as first.
 
-Archives count as media. A file with an extension the rule does not know is judged by its first bytes, so renaming a video to `.dat` does not hide it. Only the repo's own content counts: its canonical branches and tags, and what its delegates pushed or signed, issue and patch attachments included. A repo the rule cannot read in full is left unjudged and listed in `last-run/F-media-unjudged.tsv`.
-
-`MEDIA_MIN_SEEDS=1` keeps a dump no other node announces and lists it under `# REVIEW` for a person to look at. To spare a repo the rule got wrong, add its repo id to `keep.txt`.
+Archives count as media, and a file with an unknown extension is judged by its content. Only the repo's own content counts: its canonical branches and tags, and what its delegates pushed or signed, issue and patch attachments included. `MEDIA_MIN_SEEDS=1` keeps a dump no other node announces and lists it under `# REVIEW`.
 
 ## Rule G: parasite peers
 
-A **parasite peer** uses other people's repos as its file hosting. Its files sit in the storage of repos it is not a delegate of, where no repo rule can reach them. The parasite-peer rule (G) names the **peer**, and prunes nothing.
+A **parasite peer** uses other people's repos as its file hosting. The parasite-peer rule (G) names the **peer**, and prunes nothing.
 
 A peer is named when all of:
 
-1. a single file of the peer's own, matched byte for byte, sits in at least `PARASITE_MIN_REPOS` (10) repos that the peer is not a delegate of and whose own refs do not hold that file;
-2. the peer's media in the repos it is not a delegate of adds up to at least `PARASITE_MIN_BYTES` (1 MiB);
-3. and it pushed less than `PARASITE_TEXT_MAX_BYTES` (16 KiB) of anything else into the repos where non-delegates pushed media.
+1. A single file of the peer's own, matched byte for byte, sits in at least `PARASITE_MIN_REPOS` (10) repos that the peer is not a delegate of and whose own refs do not hold that file.
+2. The peer's media in the repos it is not a delegate of adds up to at least `PARASITE_MIN_BYTES` (1 MiB).
+3. The peer pushed less than `PARASITE_TEXT_MAX_BYTES` (16 KiB) of anything else into the repos where non-delegates pushed media.
 
 A delegate of any repo in storage is never accused, and neither is this node itself.
 
@@ -532,31 +472,22 @@ Blocking a peer needs `--block-peers` ([usage](#usage)). Dropping a blocked peer
 
 ## Rule H: malware operations
 
-The malware rule (H) names identities and single repos that read like a malware operation: a stealer, a drainer, a botnet and the panel that runs it. By default it prunes and blocks nothing. It can also name security research, so read each finding before acting on it.
+The malware rule (H) names identities and single repos that read like a malware operation. By default it prunes and blocks nothing. It can also name security research, so read each finding before acting on it.
 
-It looks for strong words (`MALWARE_STRONG_WORDS`: `hvnc`, `stealer`, `crypter`, `drainer`, `keylogger`, `ransomware`, `botnet`, `scam`) and weak ones (`MALWARE_WEAK_WORDS`: `c2`, `payload`, `panel`, `loader`, `zombie`, `rat`, `exploit`), as whole words, with or without a trailing `s`.
+It looks for strong words (`MALWARE_STRONG_WORDS`: `hvnc`, `stealer`, `crypter`, `drainer`, `keylogger`, `ransomware`, `botnet`, `scam`) and weak ones (`MALWARE_WEAK_WORDS`: `c2`, `payload`, `panel`, `loader`, `zombie`, `rat`, `exploit`), as whole words.
 
-- **An identity** is named when at least 2 of the repos it signed as a delegate, and at least half of them, use a word in their name or description, and those names and descriptions hold 3 different words, one of them strong. A repo matches only on the words its name or description held both when it was created and now. A matching repo counts toward an identity only if that identity created it, and any other repo counts as a plain one toward each delegate who signed it.
-- **A single repo** is named when its name or description holds a strong word, a file path or commit subject in it holds one too, and its first commit is at most 7 days older than its `rad init`, which leaves out a mirror of somebody else's tool. The rule never prunes it.
+- **An identity** is named when at least 2 repos it created use a word in their name or description, those are at least half of the repos it signed as a delegate, and they hold 3 different words, one of them strong.
+- **A single repo** is named when a strong word is in its name or description and in a file path or commit subject, and its first commit is at most 7 days older than its `rad init`. The rule never prunes it.
 
-Each finding comes with the `did:key:` or `rad:` line to add to the [deny list](#deny-list) or to `keep.txt`. In `keep.txt`, either line stops the finding being named again, and a `rad:` line also keeps that repo out of every rule and stops the malware rule (H) naming any delegate of that repo.
+Each finding comes with the `did:key:` or `rad:` line to add to the [deny list](#deny-list) or to `keep.txt`. In `keep.txt`, either line stops the finding being named again, and a `rad:` line also keeps that repo out of every rule and stops the malware rule (H) naming any of its delegates.
 
-`MALWARE_PRUNE=1` acts on the identities the rule names instead. It prunes every repo a named identity is a delegate of as `malware-op`, whatever its seed count and however recent, once its age is known and no fetch is in flight. An `--apply` run with `--block-peers` also blocks each named identity, in the run that prunes its repos. If you decline the block or it fails, run the `rad block` line the run printed. A run that holds the rule back blocks nobody.
+`MALWARE_PRUNE=1` prunes every repo a named identity is a delegate of as `malware-op`, whatever its age or seed count. An `--apply` run with `--block-peers` also blocks each named identity. Spared are repos with signed refs from an identity in `keep.txt` or from a delegate of a pinned, kept or your own repo, and a delegate of a spared repo is not blocked.
 
-The rule spares a repo with signed refs from an identity in `keep.txt` or from a delegate of a pinned, kept or your own repo, and does not block a named identity that is a delegate of a spared repo. To undo a verdict, run `rad prune quarantine restore` on the repo. That clears its delegates of the rule, and prints the `rad unfollow <nid>` that lifts a block an earlier run put on one of them.
+To undo a verdict, run `rad prune quarantine restore <rid>`. That clears the repo's delegates of the rule, and prints the `rad unfollow <nid>` that lifts a block on one of them.
 
 ## Development
 
-```sh
-tests/run.sh                 # everything
-tests/run.sh -k quarantine   # only the sections that mention "quarantine"
-```
-
-Needs only `bash`, `git`, `gzip`, `iconv`, `openssl` and coreutils. With `shellcheck` installed, it also fails on any shellcheck warning in the script or the suite. It builds a hermetic fixture and runs the real script against it, so it never reads or writes the real node.
-
-The suite is cut into sections, one per fixture rebuild. A whole run takes minutes and a single section takes seconds. `-k` takes a regular expression and runs every section whose text contains a match, so a test name, a repo id, a setting or a rule letter all select one. The fixture is kept under `TMPDIR` for an hour; `RSP_FIXTURE_CACHE=0` builds it fresh every time.
-
-See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for where to report a repo the tool got wrong, what such a report needs to carry, and how to send a patch. See [`CHANGELOG.md`](./CHANGELOG.md) for release history.
+`tests/run.sh` runs the script against a temporary fixture, and never touches the real node. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for how to report a repo the tool got wrong or send a patch, and [`CHANGELOG.md`](./CHANGELOG.md) for release history.
 
 ## Support
 

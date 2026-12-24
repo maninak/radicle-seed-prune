@@ -7272,7 +7272,7 @@ open_audit
 
 if [ "$QUARANTINE" = 1 ]; then
   echo "# unseed + block + quarantine $nplan repos (recoverable for ${QUARANTINE_DAYS}d)..."
-  # Brings back a quarantine deleted by hand while the scan ran, which the README allows.
+  # Brings back a quarantine deleted manually while the scan ran.
   mkdir -p "$quar" 2>/dev/null || true
 else
   echo "# unseed + block + delete $nplan repos..."
