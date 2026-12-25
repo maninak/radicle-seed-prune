@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **A rule that an unattended run leaves out is now called skipped, no longer held back.** `last-run/held.tsv` is now `last-run/skipped-rules.tsv`, with the same columns. The output says `SKIPPED` where it said `HELD BACK`, the run's log says `# skipped: rule`, and `quarantine list` heads its days column `DAYS`. Logs from 0.11.0 and older are still read.
+
 ## [0.11.0] - 2026-12-25
 
 ### Changed

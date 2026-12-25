@@ -242,7 +242,7 @@
             radHome = lib.mkOption {
               type = lib.types.path;
               default = "/var/lib/radicle";
-              description = "The node's Radicle home (RAD_HOME), holding `storage` and `node`.";
+              description = "The node's Radicle home (RAD_HOME), with `storage` and `node` in it.";
             };
 
             recommended = lib.mkEnableOption (

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Test double for `git` and `awk` under the parasite-peer rule (G): makes one worker write its
 # rows in halves and another write a delegate row in between. The awk printing $RSP_CUT_NID's
-# rows for zpara1 is fed all its input, then held short of its end until zparaown's worker has
+# rows for zpara1 is fed all its input, then stopped short of its end until zparaown's worker has
 # written its delegate row. So whatever awk still buffers comes out after that row.
-# RSP_CUT_ALWAYS=1 holds back all past byte 4000, however awk writes. As `mktemp`, it fails for
+# RSP_CUT_ALWAYS=1 cuts all past byte 4000, however awk writes. As `mktemp`, it fails for
 # zparaown's worker, which then dies before it reads a repo. RSP_CUT_DEAD=scans also kills the
 # activity scan's worker at zparaown, and RSP_CUT_DEAD=always every git that reads its delegates.
 set -uo pipefail

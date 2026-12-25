@@ -18,10 +18,10 @@
 <text x="18" y="54" xml:space="preserve">$ rad prune check-mine</text>
 <text x="18" y="73" xml:space="preserve"><tspan class="d">#</tspan> <tspan class="w b">check-mine</tspan>  <tspan class="d">2 public repos of yours, judged as a seed judges them once they are old enough</tspan></text>
 <text x="18" y="92" xml:space="preserve"><tspan class="d"># rules  </tspan>A junk-name, D spam-batch, F media, H malware   not checked: B size, C stale, G parasite-peer, deny lists</text>
-<text x="18" y="111" xml:space="preserve"><tspan class="d">#        </tspan>A seed also looks for media batches across every repo it holds, so it can find one this check misses.</text>
+<text x="18" y="111" xml:space="preserve"><tspan class="d">#        </tspan>A seed also looks for media batches across every repo it has, so it can find one this check misses.</text>
 <text x="18" y="130" xml:space="preserve"></text>
 <text x="18" y="149" xml:space="preserve"><tspan class="r b">would-prune</tspan>  example-clips    <tspan class="d">rad:z&lt;rid&gt;</tspan>  <tspan class="r">media-dump</tspan></text>
-<text x="18" y="168" xml:space="preserve">             It holds images, video, audio or archives, no source or build file, and under 2KiB of</text>
+<text x="18" y="168" xml:space="preserve">             It has images, video, audio or archives, no source or build file, and under 2KiB of</text>
 <text x="18" y="187" xml:space="preserve">             anything else.</text>
 <text x="18" y="206" xml:space="preserve">             <tspan class="w b">Fix:</tspan> add what the media belongs to, such as its source, its build files or pages that</text>
 <text x="18" y="225" xml:space="preserve">             use it, or host the media elsewhere and link to it.</text>

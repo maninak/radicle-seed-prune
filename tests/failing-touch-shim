@@ -4,7 +4,7 @@
 # move itself works, which is the shape of a quarantine on a filesystem that will not take a
 # timestamp.
 set -uo pipefail
-# The shim's dir leads PATH, so the rest of PATH holds the real one (getconf PATH has none
+# The shim's dir leads PATH, so the rest of PATH has the real one (getconf PATH has none
 # in a Nix build)
 real=$(PATH=${PATH#"${0%/*}:"} command -v touch)
 for a in "$@"; do

@@ -14,7 +14,7 @@
 # To run several -n at the same time, run one alone first. It builds the fixture they all copy,
 # and two that build it at once delete it under each other.
 #
-# `[ a ] && [ b ]; left=$?` keeps whether the condition held, on purpose.
+# `[ a ] && [ b ]; left=$?` keeps whether the condition was true, on purpose.
 # shellcheck disable=SC2319
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -24,7 +24,7 @@ ok(){ PASS=$((PASS+1)); printf 'ok   - %s\n' "$1"; }
 no(){ FAIL=$((FAIL+1)); printf 'FAIL - %s\n' "$1"; }
 # This machine cannot run the check. Printed, so a check skipped for good stays visible.
 skip(){ printf 'skip - %s\n' "$1"; }
-# true when plan text $1 holds a row for rid $2
+# true when plan text $1 has a row for rid $2
 has(){ grep -qE "^$2 " <<<"$1"; }
 
 # ---- fixture -----------------------------------------------------------------
@@ -168,7 +168,7 @@ dlg(){
 hex(){ od -An -tx1 -v | tr -d ' \n'; }
 u32(){ printf '%08x' "$1"; }
 sshstr(){ local h; h=$(printf '%s' "$1" | hex); printf '%s%s' "$(u32 $(( ${#h} / 2 )))" "$h"; }
-# Prints the "gpgsig" header holding the signature of key file $1 over file $2.
+# Prints the "gpgsig" header with the signature of key file $1 over file $2.
 sig_header(){
   local pub sig kblob sblob blob
   pub=$(openssl pkey -in "$1" -pubout -outform DER | hex); pub=${pub:24}
@@ -246,14 +246,14 @@ e_tree(){
   local w spec; w=$(mktemp -d -p "$ROOT")
   git -C "$w" init -q -b master
   git -C "$w" config user.email a@b; git -C "$w" config user.name a
-  # Builds on what the ref holds, so a second call adds a commit as a COB gains an op. Each
+  # Builds on what the ref has, so a second call adds a commit as a COB gains an op. Each
   # call lists the whole tree; files left out stay only in history.
   if GIT_DIR="$STORAGE/$rid" git rev-parse --verify -q "$ref" >/dev/null 2>&1; then
     git -C "$w" fetch -q "$STORAGE/$rid" "$ref" && git -C "$w" reset -q --hard FETCH_HEAD
     find "$w" -maxdepth 1 -type f -delete
   fi
   # "name:bytes" is random filler; a kind suffix writes a real file header for the content
-  # sniff to recognise. "same" pads with zeros, so two repos given it hold one blob.
+  # sniff to recognise. "same" pads with zeros, so two repos given it share one blob.
   local name rest bytes kind
   for spec in "$@"; do
     name=${spec%%:*}; rest=${spec#*:}; bytes=${rest%%:*}
@@ -432,7 +432,7 @@ _build_fixture(){
     GIT_AUTHOR_DATE="@$ts +0000" GIT_COMMITTER_DATE="@$ts +0000" git -C "$w" commit -q -m c
     git -C "$w" push -q "$d" master:master 2>/dev/null
     rm -rf "$w"
-    # refs/rad/id holds the identity document (embeds/radicle.json) that names the delegates.
+    # refs/rad/id has the identity document (embeds/radicle.json) that names the delegates.
     # Only the local node writes it, so a stranger's push cannot move it. Committed at the
     # repo's own date to leave its activity clocks alone. zmediapeer's description names the
     # stranger by did:key, which does not make them a delegate.
@@ -498,13 +498,13 @@ _build_fixture(){
   e_tree zmediazero  60 master "clip.mp4:40000"                  # no other seeds      -> kept
   # The same clip in a namespace twice. zmediacob's is the delegate's own issue. zmediapeer's
   # is a stranger's, and counting it would let anyone get a near-empty repo deleted by
-  # pushing it a video. Both branches hold 100 bytes of text, so whose namespace it is, is
+  # pushing it a video. Both branches have 100 bytes of text, so whose namespace it is, is
   # the ONLY difference.
   e_tree zmediacob   60 master "notes.txt:100"
   e_tree zmediacob   60 "refs/namespaces/$(dlg zmediacob)/refs/cobs/xyz.radicle.issue/aaa" \
                         "clip.mp4:40000"
   e_tree zmediazip   60 master "payload.dat:40000:zip"          # a zip of something  -> pruned
-  # An attachment in an earlier op. The COB's tip holds only the later reply, so reading the
+  # An attachment in an earlier op. The COB's tip has only the later reply, so reading the
   # tip alone sees no media.
   local past
   past=refs/namespaces/$(dlg zmediapast)/refs/cobs/xyz.radicle.issue/ccc
@@ -533,12 +533,12 @@ _build_fixture(){
   e_tree zmediagzu   60 master "notes.txt.gz:40000:gzu16"       # UTF-16, compressed  -> kept
   e_tree zmediagzw   60 master "notes.txt.gz:40000:gzu32"       # UTF-32, compressed  -> kept
   e_tree zmediagzb   60 master "notes.txt.gz:40000:gzu16be"     # UTF-16BE, compressed -> kept
-  # The Makefile is empty, so it holds the very same blob as Blank.png, which git lists first.
+  # The Makefile is empty, so it has the very same blob as Blank.png, which git lists first.
   e_tree zmediamake  60 master "Blank.png:0" "clip.mp4:40000" "Makefile:0"    # -> kept
   # A name with a non-ASCII byte, which git quotes unless told not to.
   e_tree zmediasrc   60 master "clip.mp4:40000" "café/main.py:50"   # a source file    -> kept
   # The ratio path: a README too big for the dump budget but tiny beside the clip. Zero-filled
-  # clips stay small on disk, and each size is unique, so no other repo holds the same
+  # clips stay small on disk, and each size is unique, so no other repo has the same
   # blob.
   e_tree zmediaratio  60 master "clip.mp4:6400001:same" "README.md:3000"            # -> pruned
   e_tree zmediaratio  60 refs/heads/dev "README.md:3100"            # the same README, edited
@@ -559,7 +559,7 @@ _build_fixture(){
   # not opening the millions a seed carries.
   e_tree zmediaop     60 master "clip.mp4:40000:mp4" "0:4096:mp4"
   e_tree zmediaman    60 master "clip.mp4:40000:mp4" "manifest:4096:mp4"
-  # A path may hold spaces, so a classifier reading the line's last word sees "0" here and
+  # A path may contain spaces, so a classifier reading the line's last word sees "0" here and
   # waves the file through as a COB op payload.
   e_tree zmediaspc    60 master "clip.mp4:40000:mp4" "notes 0:4096:mp4"
   # Every other fixture repo has two refs, so a cap of 2 singles this one out.
@@ -567,7 +567,7 @@ _build_fixture(){
   e_tree zmediarefs   60 extra  "other.mp4:40000:mp4"
   e_tree zmediawide   60 master "payload.dat:40000:mp4" "README.md:70000"
   # The docs/ subtree is deleted after the push, so the walk sees the clip, then fails before
-  # the README that would spare the repo. A short list must not read as a repo holding less.
+  # the README that would spare the repo. A short list must not read as a repo having less.
   e_tree zmediatorn   60 master "clip.mp4:40000:mp4" "docs/README.md:4096"
   torn_tree=$(GIT_DIR="$STORAGE/zmediatorn" git rev-parse 'master^{tree}:docs')
   rm -f "$STORAGE/zmediatorn/objects/${torn_tree:0:2}/${torn_tree:2}"
@@ -579,7 +579,7 @@ _build_fixture(){
   e_tree zmediapeer  60 master "notes.txt:100"
   local stranger=$STRANGER_NID
   # A README on the branch and a clip on the delegate's own issue, replicated by a peer.
-  # Replication mirrors the branch, so a stranger's refs hold the README too. Subtracting
+  # Replication mirrors the branch, so a stranger's refs have the README too. Subtracting
   # that leaves the un-mirrored clip, and a real repo looking like a dump.
   e_tree zmediamirr  60 master "README.md:8192"
   e_tree zmediamirr  60 "refs/namespaces/$(dlg zmediamirr)/refs/cobs/xyz.radicle.issue/aaa" \
@@ -660,19 +660,25 @@ put_id(){
 }
 # One past applied run, as the ratchet reads it: an audit log and its history.log line.
 # $1 = which run (1-9, oldest first), then any of "reason:count" for what it pruned,
-# "held:<rule>" for a rule it held back, "rules:<letters>" for the rules it ran with.
+# "skipped:<rule>" for a rule it skipped, "v0.11:<rule>" for one as
+# 0.11.0 logged it, "rules:<letters>" for the rules it ran with.
 past_run(){
-  local i=$1 spec reason count r log="prune-2026010${1}T000000Z.log" rules="" held=""
+  local i=$1 spec reason count r log="prune-2026010${1}T000000Z.log" rules="" skipped="" old=""
   shift
   for spec in "$@"; do
-    case $spec in rules:*) rules="  rules=${spec#rules:}" ;; held:*) held+=" ${spec#held:}" ;; esac
+    case $spec in
+      rules:*) rules="  rules=${spec#rules:}" ;;
+      skipped:*) skipped+=" ${spec#skipped:}" ;;
+      v0.11:*) old+=" ${spec#v0.11:}" ;;
+    esac
   done
   mkdir -p "$AUDIT_DIR"
   { printf '# What one rad prune run removed from storage or blocked, one repo per row.\n'
     printf '# 2026-01-0%sT00:00:00Z  pressure=0%%%s\n' "$i" "$rules"
-    for r in $held; do printf '# held back: rule %s, 99 repos (usual 0, limit 20)\n' "$r"; done
+    for r in $skipped; do printf '# skipped: rule %s, 99 repos (usual 0, limit 20)\n' "$r"; done
+    for r in $old; do printf '# held back: rule %s, 99 repos (usual 0, limit 20)\n' "$r"; done
     for spec in "$@"; do
-      case $spec in rules:*|held:*) continue ;; esac
+      case $spec in rules:*|skipped:*|v0.11:*) continue ;; esac
       reason=${spec%%:*}; count=${spec#*:}
       for r in $(seq 1 "$count"); do
         printf 'zpast%s%s%s\t1\t1\t1\t%s\tpast\t1\t\n' "$i" "${reason//-/}" "$r" "$reason"
@@ -713,7 +719,7 @@ WRITER=zWRITERxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 CONTRIB=$(dlg zparaown)
 
 # A past run's audit log as the undo reads it: $1 names the file, $2 is its stamp line after
-# "# ", and stdin holds its rows and "#" lines as a run writes them.
+# "# ", and stdin has its rows and "#" lines as a run writes them.
 undo_log(){
   mkdir -p "$AUDIT_DIR"
   { printf '# What one rad prune run removed from storage or blocked, one repo per row.\n'
@@ -1106,7 +1112,7 @@ grep -qE "^zmediagzv .*media-dump" <<<"$plan" \
   || no "a .csv.gz name hid the video inside it"
 ! has "$plan" "zmediahost" \
   && ok "a seed's logo under its hostname is not a dump" \
-  || no "a hostname-named repo holding a logo was judged a dump"
+  || no "a hostname-named repo with a logo was judged a dump"
 grep -qE "^zmediahostbig .*media-dump" <<<"$plan" \
   && ok "a hostname spares no more media than a logo needs" \
   || no "a hostname-named repo spared a clip over MEDIA_HOST_MAX_BYTES"
@@ -1115,7 +1121,7 @@ grep -qE "^zmediapng .*media-dump" <<<"$plan" \
   || no "a repo named wallpapers.png passed as a seed's logo"
 grep -qE "^zmediagzt .*media-dump" <<<"$plan" \
   && ok "a tar compressed and named like text counts as media" \
-  || no "a .txt.gz holding binary data passed as text"
+  || no "a .txt.gz with binary data passed as text"
 { ! has "$plan" "zmediagzu" && ! has "$plan" "zmediagzw" && ! has "$plan" "zmediagzb"; } \
   && ok "UTF-16 and UTF-32 text with a byte-order mark counts as text" \
   || no "compressed UTF-16 or UTF-32 notes were judged media"
@@ -1161,7 +1167,7 @@ grep -qE "^zmediabrk .*media-dump" <<<"$plan" \
 grep -qE "^zmediaspc .*media-dump" <<<"$plan" \
   && ok "a space in a path does not turn its last word into the filename" \
   || no "a file called \"notes 0\" passes as a COB op payload"
-# The fragment a half-finished listing leaves holds the clip and not the README, so judging
+# The fragment a half-finished listing leaves has the clip and not the README, so judging
 # it would delete the repo on the evidence that failed to arrive.
 { ! has "$plan" "zmediatorn" && grep -q 'could not judge 1 repo,' <<<"$plan"; } \
   && ok "a repo whose listing dies part-way is left unjudged, not pruned on the fragment" \
@@ -1172,7 +1178,7 @@ grep -qE "^zmediaspc .*media-dump" <<<"$plan" \
 { ! has "$plan" "zmediacut" && grep -q 'could not judge 1 repo,' <<<"$plan"; } \
   && ok "rule F stops reading a repo once its text clears the widest budget" \
   || no "the walk read past the point where the verdict was already settled"
-# Only a delegate can move a branch or a tag, so what one holds is this repo's own content
+# Only a delegate can move a branch or a tag, so what one has is this repo's own content
 # however many peers have a copy of it.
 ! has "$plan" "zmediamirr" \
   && ok "a peer replicating a repo does not subtract the repo's own branch from itself" \
@@ -1183,7 +1189,7 @@ grep -qE "^zmediaspc .*media-dump" <<<"$plan" \
 
 # --- rule F leaves a repo unjudged when the stage shaping its listing dies --- The git
 # readers before it see only a closed pipe, so only that stage's exit shows it.
-# zmediatwo's README spares it, and the cut listing holds the clip alone.
+# zmediatwo's README spares it, and the cut listing has the clip alone.
 build_fixture; assert_isolated
 tornawk="$ROOT/torn-awk"; mkdir -p "$tornawk"
 cp "$HERE/torn-awk-shim" "$tornawk/awk"; chmod +x "$tornawk/awk"
@@ -1198,7 +1204,7 @@ plan=$(PATH="$tornawk:$PATH" run)
 # so the stranger's clip sits in the history of the delegate's own COB ref. The stranger's
 # commit names the delegate as author and carries the delegate's signature, copied from the
 # reply. Only a signature over the commit's own tree shows who made it.
-# zmediacob gains a branch whose tip is gone from the object store. What it held is
+# zmediacob gains a branch whose tip is gone from the object store. What it had is
 # unknown, so the repo cannot be judged on what is left.
 # A stranger's branch at the newest op of zmediapast's issue must not hide the older clip, nor
 # may an op with much text shield it that names the delegate but is signed by another key.
@@ -1272,7 +1278,7 @@ build_fixture; assert_isolated
 # --- rule F: the batch path, and every threshold behind a media verdict ---
 plan=$(run)
 
-# The batch path. A README clears the single-repo budget, so only other repos holding the
+# The batch path. A README clears the single-repo budget, so only other repos with the
 # same file reach these. zbatch4's script spares nothing here; zbatch5's Makefile does.
 [ "$(grep -cE "^zbatch[124] .*media-batch" <<<"$plan" || true)" = 3 ] \
   && ok "repos reposting one clip behind a README are pruned (media-batch)" \
@@ -1284,7 +1290,7 @@ plan=$(run)
   && ok "the repo that published the clip first is not in its own batch" \
   || no "the batch path spares the first holder"
 ! has "$plan" "zbatchodd" \
-  && ok "the same README over a clip nobody else holds still spares the repo" \
+  && ok "the same README over a clip nobody else has still spares the repo" \
   || no "the batch path is about the sharing, not the README"
 plan_fk=$(MEDIA_MIN_BATCH=6 run)
 [ "$(grep -cE "^zbatch[1-5] " <<<"$plan_fk" || true)" = 0 ] \
@@ -1321,7 +1327,7 @@ plan_fx=$(MEDIA_EXTS='bin' run)
 { grep -qE "^zmediabin .*media-dump" <<<"$plan_fx" && ! has "$plan_fx" "zmediaone"; } \
   && ok "MEDIA_EXTS decides what counts as media, both ways" || no "MEDIA_EXTS is vacuous"
 
-# Rule F may prune the last copy we know of: its evidence is what the repo itself holds.
+# Rule F may prune the last copy we know of: its evidence is what the repo itself has.
 grep -qE "^zmediazero .*media-dump" <<<"$plan" \
   && ok "a media dump no other node seeds is pruned by default" \
   || no "the default seed floor spared a dump nobody else seeds"
@@ -1354,10 +1360,10 @@ plan_tie=$(run)
 build_fixture; assert_isolated
 
 # --- the profile exception --- A profile is a picture and a short profile.json, the shape of a
-# media dump, so rules A, C and F skip a small repo whose document holds the profile payload.
+# media dump, so rules A, C and F skip a small repo whose document has the profile payload.
 # Every other rule and the deny list still prune one. The media repos are 10 days old, judged
 # at the default media floor. zmediazero is a profile no other node seeds, and zmediaone is the
-# same without the payload. zmediamd holds over 4 MiB of its own delegate's
+# same without the payload. zmediamd has over 4 MiB of its own delegate's
 # media. zmediabin only names the payload in its description. zridin25's
 # document cannot be read.
 sed -i 's/^\(zmediaone\t[^\t]*\t\)2/\10/' "$RSP_MANIFEST"
@@ -1390,7 +1396,7 @@ grep -qE '^zmediamd .* media-dump ' <<<"$plan" \
   && ok "the junk-name (A) and stale (C) rules skip a profile" \
   || no "a profile was planned for its name or its age"
 ! has "$plan" zridin25 \
-  && ok "a repo whose identity document cannot be read is not pruned as if it held no profile" \
+  && ok "a repo whose identity document cannot be read is not pruned as if it had no profile" \
   || no "an unreadable identity document left a possible profile to the stale rule"
 { grep -qE '^zbig2 .* size-outlier ' <<<"$plan" && grep -qE '^zspam2 .* spam-batch ' <<<"$plan" \
   && grep -qE '^zbar8 .* denied ' <<<"$plan"; } \
@@ -1732,7 +1738,7 @@ e_tree zparatxt2 60 "refs/namespaces/$WRITER/refs/cobs/xyz.radicle.issue/ddd" "n
 e_tree zparatxt2 60 "refs/namespaces/$PARA/refs/rad/sigrefs" "refs:8192" "signature:64"
 only_para text-1 && only_para text-1 \
   && ok "a peer's text in a repo without media clears it, also when the scan is cached" \
-  || no "rule G named a peer who writes in repos that hold no media"
+  || no "rule G named a peer who writes in repos that have no media"
 git --git-dir="$STORAGE/zparatxt2" update-ref -d "refs/namespaces/$PARA/refs/rad/sigrefs"
 hide(){ for d in "$STORAGE"/zpara[123]; do
   git --git-dir="$d" for-each-ref --format='%(refname)' "refs/namespaces/$PARA/" | while read -r r; do
@@ -1799,7 +1805,7 @@ chmod +x "$ROOT/dead/git"
 gplan=$(ulimit -v 400000; PATH="$ROOT/dead:$PATH" JOBS=1 RULES=AG CACHE_DIR="$cutrow/cache-5" "$SCRIPT" 2>&1); rc=$?
 { [ "$rc" = 0 ] && has "$gplan" zjunk1 && grep -q "$PARA" <<<"$gplan" \
     && ! grep -q "$CONTRIB" <<<"$gplan" \
-    && grep -q 'WARN 1 repo(s) hold an identity document over 1 MiB .*: rad:zhuge$' <<<"$gplan" \
+    && grep -q 'WARN 1 repo(s) have an identity document over 1 MiB .*: rad:zhuge$' <<<"$gplan" \
     && grep -q '1 repo had an unreadable identity' <<<"$gplan"; } \
   && ok "a repo whose identity is not read costs only itself, and is named" \
   || no "a repo whose identity is not read took other repos' verdicts with it (rc=$rc)"
@@ -1841,7 +1847,7 @@ plan=$(run)
 # force-pushing fresh dates would renew rules D and F forever. They use the older of that
 # and this seed's first-seen date, which nobody outside can reach.
 grep -qE "^zspamaged .*spam-batch" <<<"$plan" \
-  && ok "day-old refs do not save a batch member the seed has held for a year" \
+  && ok "day-old refs do not save a batch member the seed has had for a year" \
   || no "first-seen ledger overrides young refs"
 plan_fs=$(FIRST_SEEN=/dev/null run)
 ! has "$plan_fs" "zspamaged" \
@@ -2023,7 +2029,7 @@ out=$(DISK_AWARE=0 run)
   || no "a dateless ref blinded the age rules, and the repo went unjudged"
 
 # The terminal output is trimmed and scrolls away, so every run, dry ones too, writes the
-# lists out whole. They must hold the rows the screen left out, and say where they are.
+# lists out whole. They must have the rows the screen left out, and say where they are.
 build_fixture; assert_isolated
 L="$RSP_HOME/prune-audit/last-run"
 short=$(DISK_AWARE=0 PLAN_COLLAPSE_ROWS=2 PLAN_FULL=0 run)
@@ -2033,8 +2039,8 @@ planned=$(sed -n 's/^# PLAN   prune \([0-9]*\) repo.*/\1/p' <<<"$short")
 screenrows=$(grep -cE '^z[1-9A-HJ-NP-Za-km-z]+ ' <<<"$short")
 cols=$(printf '# rid\tsize_bytes\tother_seeds\tlast_activity_unix\treason')
 cols=$cols$(printf '\tname\tage_from_unix\tnear_threshold')
-# Read months later, a file of rids says nothing of what it holds or which run wrote it, so
-# each opens with what it holds and the stamp of its run.
+# Read months later, a file of rids says nothing of what it contains or which run wrote it, so
+# each opens with what it contains and the stamp of its run.
 stamped=1
 for f in "$L"/*; do
   head -n1 "$f" | grep -qE '^# [A-Z][a-z]' || stamped=0
@@ -2100,7 +2106,7 @@ upgraded=$(DISK_AWARE=0 MEDIA_MAX_REFS=0 CACHE=0 run)
 
 # A .ts recording shares TypeScript's extension, so only its bytes say video. Over
 # MEDIA_SNIFF_TEXT_BYTES a text-named file is read and must not pass for code. The
-# copies have no rad ls name, so each holds over 1 MiB of media, below which an unnamed
+# copies have no rad ls name, so each has over 1 MiB of media, below which an unnamed
 # repo is spared.
 build_fixture; assert_isolated
 L="$RSP_HOME/prune-audit/last-run"
@@ -2116,7 +2122,7 @@ e_tree zmediacap 60 master "${cap[@]}" "0tail.bin:2500"
 cp -a "$STORAGE/zmediamd" "$STORAGE/zmediacap2"
 e_tree zmediacap2 60 master "${cap[@]}" "0tail.bin:100"
 # A video beside 200 small text files already past the widest budget. No verdict is in
-# reach whatever the one unread file holds, so the repo is spared, not reported unjudged.
+# reach whatever the one unread file contains, so the repo is spared, not reported unjudged.
 many=(); for i in $(seq -w 1 200); do many+=("t$i.bin:400"); done
 cp -a "$STORAGE/zmediamd" "$STORAGE/zmediamany"
 e_tree zmediamany 60 master "big.mp4:1200000:mp4" "${many[@]}" "0tail.bin:300"
@@ -2350,7 +2356,7 @@ DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply --block-peers \
   || no "--block-peers blocked a peer with nobody there to approve it"
 
 # The unattended form, behind two opt-ins because it blocks a peer across every repo with
-# nobody reviewing. "Exclusions (never touched)" holds for every action: a kept repo
+# nobody reviewing. "Exclusions (never touched)" is true for every action: a kept repo
 # keeps the parasite's refs, and the block alone stops anything new landing in it.
 build_fixture; assert_isolated
 export PARASITE_MIN_REPOS=3 PARASITE_MIN_BYTES=65536 PARASITE_TEXT_MAX_BYTES=4096
@@ -2714,10 +2720,10 @@ DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/de
   && ok "a pruned repo is moved to quarantine intact, not destroyed" \
   || no "a pruned repo was not recoverable from quarantine"
 out=$("$SCRIPT" quarantine list 2>&1)
-{ grep -qE '^zjunk1 .* junk-name +test-old$' <<<"$out" && grep -q 'HELD' <<<"$out"; } \
+{ grep -qE '^zjunk1 .* junk-name +test-old$' <<<"$out" && grep -qE '^RID +SIZE +DAYS +DELETED IN +REASON +NAME$' <<<"$out"; } \
   && ok "quarantine list names what a past run pruned, why, and the repo's name" \
   || no "quarantine list did not show the quarantined repo, why it went, or its name"
-# A log written before 0.8.0 can hold a name as its delegate wrote it: here a C1 escape, raw
+# A log written before 0.8.0 can contain a name as its delegate wrote it: here a C1 escape, raw
 # and as UTF-8, and a right-to-left override. The log sorts last, so its row is the one shown.
 printf 'zjunk1\t-\t-\t-\tjunk-name\told\233[2J\302\233[2J\342\200\256name\n' \
   > "$RSP_HOME/prune-audit/prune-zz.log"
@@ -2777,7 +2783,7 @@ echo zkeptd3 >> "$RSP_HOME/prune-audit/keep.txt"
   && ok "quarantine delete --all empties it, except a repo keep.txt lists" \
   || no "quarantine delete --all left a repo behind, or deleted a kept one"
 
-# Storage may hold only half of a repo it holds too, so --all leaves the copy and naming it
+# Storage may have only half of a repo it has too, so --all leaves the copy and naming it
 # is what deletes it.
 mkdir -p "$Q/zdead2"; cp -a "$STORAGE/zfresh4" "$Q/zfresh4"
 out=$("$SCRIPT" quarantine delete --all 2>&1); rc=$?
@@ -2786,7 +2792,7 @@ out=$("$SCRIPT" quarantine delete --all 2>&1); rc=$?
 { [ "$left" = 0 ] && [ "$rc" = 0 ] && [ "$rc2" = 0 ] && [ ! -e "$Q/zfresh4" ] \
     && grep -q 'WARN zfresh4 is in storage and in the quarantine' <<<"$out" \
     && grep -q 'left 2 repo(s) in .*quarantine delete <rid>' <<<"$out"; } \
-  && ok "quarantine delete --all leaves and names a copy of a repo storage holds too" \
+  && ok "quarantine delete --all leaves and names a copy of a repo storage has too" \
   || no "quarantine delete --all took a copy of a repo in storage (left=$left rc=$rc, $rc2)"
 
 # A disk that is not mounted shows no repo, and then nothing says which copies are the only ones.
@@ -2834,14 +2840,14 @@ fi
 if [ "$(id -u)" = 0 ]; then skip "a run that cannot purge a repo (runs as root)"
 else
   bad=""
-  for end in nothing-planned critical all-held pruned; do
+  for end in nothing-planned critical all-skipped pruned; do
     build_fixture; assert_isolated
     Q="$AUDIT_DIR/quarantine"; mkdir -p "$Q/zstuck1/objects/aa"; chmod 555 "$Q/zstuck1/objects"
     [ "$end" = critical ] || touch -d "40 days ago" "$Q/zstuck1"
     knobs=(RULES=H DISK_AWARE=0)
     case $end in
       critical) knobs=(RULES=H DISK_AWARE=1 PRESSURE_CRIT_PCT=100 PRESSURE_CRIT_GB=999999) ;;
-      all-held) for i in 1 2 3 4; do past_run "$i"; done; knobs=(RULES=A RATCHET_FLOOR=0) ;;
+      all-skipped) for i in 1 2 3 4; do past_run "$i"; done; knobs=(RULES=A RATCHET_FLOOR=0) ;;
       pruned)   knobs=(RULES=A) ;;
     esac
     env "${knobs[@]}" "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >"$ROOT/stuck.out" 2>&1; rc=$?
@@ -2964,7 +2970,7 @@ else
     skip "a copy made while run.lock is deleted (flock is not installed)"
   fi
 
-  # The node takes a push while the copy is under way. The original then holds what the copy
+  # The node takes a push while the copy is under way. The original then has what the copy
   # does not. The push reaches zbig2 once cp is done, or makes cp fail. In the last three the
   # copy has its name already, so both stay: refs of the original are lost, git fails once
   # after a push, or a push comes.
@@ -3079,13 +3085,13 @@ for by in window critical purge restore; do
     restore)  out=$("$SCRIPT" quarantine restore zjunk1 2>&1) && bad="$bad restore:rc=0" ;;
   esac
   [ "$(GIT_DIR="$Q/zjunk1" git for-each-ref 2>/dev/null)" = "$refs_was" ] || bad="$bad $by:gone"
-  # No check of the two copies tells for sure which one holds everything.
+  # No check of the two copies tells for sure which one has everything.
   { grep -qi 'zjunk1 is in storage and in the quarantine.*keep both' <<<"$out" \
       && ! grep -q 'delete' <<<"$(grep 'zjunk1 is in storage' <<<"$out")"; } || bad="$bad $by:advice"
 done
 [ -d "$d" ] && ! grep -qx 'block rad:zjunk1' "$RSP_HOME/.stub_policy" || bad="$bad planned"
 [ -z "$bad" ] \
-  && ok "a quarantined copy stays, and is named, while storage holds the repo too" \
+  && ok "a quarantined copy stays, and is named, while storage has the repo too" \
   || no "a quarantined copy that may be the only whole one was deleted or not named:$bad"
 
 # A run stopped between the block and the move leaves the repo in storage under a block no
@@ -3201,7 +3207,7 @@ has "$(RULES=A run)" "zjunk1" \
   || no "a storage dir that is a symlink read as empty"
 
 # A disk that did not mount leaves an empty directory. That is no seed with nothing to prune,
-# and the quarantine may hold the last copies.
+# and the quarantine may have the last copies.
 build_fixture; assert_isolated
 RULES=A "${NOTTY[@]}" "$SCRIPT" >/dev/null 2>&1
 mkdir -p "$AUDIT_DIR/quarantine/zexpq1"; touch -d "40 days ago" "$AUDIT_DIR/quarantine/zexpq1"
@@ -3328,7 +3334,7 @@ cp -r "$STORAGE" "$odd"
 DISK_AWARE=0 STORAGE="$odd" "${NOTTY[@]}" "$SCRIPT" </dev/null >/dev/null 2>&1
 out=$(DISK_AWARE=0 STORAGE="$odd" "${NOTTY[@]}" "$SCRIPT" </dev/null 2>&1)
 { ! grep -q 'unknown option' <<<"$out" && grep -q 'cache  media reuses' <<<"$out"; } \
-  && ok "a storage path holding shell and sed metacharacters still caches correctly" \
+  && ok "a storage path with shell and sed metacharacters still caches correctly" \
   || no "a '#' in STORAGE broke the already-read list"
 
 # Rule G judges a peer across all storage, adding cached and fresh rows. A repo counted twice,
@@ -3498,7 +3504,7 @@ out=$(env -u DISK_AWARE -u ABS_SIZE_FLOOR_MB -u MEDIA_MIN_BYTES -u RULES \
 # --- a cap on storage below its filesystem --- The fake df shows a 1 TB disk with 900 GB free,
 # so rule B waits. A btrfs quota of 10 MB on storage's subvolume with 9 MB used leaves 1 MB,
 # under the 2 MB relaxed threshold, so B prunes, whether it limits the bytes the subvolume
-# refers to or only those it holds alone. Counters that need a rescan are not read. A 1
+# refers to or only those it has alone. Counters that need a rescan are not read. A 1
 # GB STORAGE_LIMIT_GB with the relaxed threshold at all of it puts any used byte under it,
 # where df's 100% free does not.
 build_fixture; assert_isolated
@@ -3638,7 +3644,7 @@ out=$(DISK_AWARE=1 PRESSURE_CRIT_PCT=100 PRESSURE_CRIT_GB=999999 ABS_SIZE_FLOOR_
     && grep -q 'critical .*: purged 1 repo(s) out of quarantine' <<<"$out" \
     && grep -q '2 repo(s) in .*keep.txt or also in storage stay in it' <<<"$out"; } \
   && ok "a critical disk empties the quarantine, window or not, and counts what stays" \
-  || no "quarantine held disk hostage at the critical free-space threshold"
+  || no "quarantine kept disk hostage at the critical free-space threshold"
 [ -d "$Q/zkeptquar" ] \
   && ok "a critical disk leaves a repo in keep.txt in the quarantine" \
   || no "a critical disk deleted a quarantined repo keep.txt keeps"
@@ -3730,7 +3736,7 @@ out=$("$SCRIPT" 2>&1)
     && grep -qF "listed 1 repo(s) twice, such as rad:ztwoyr3." <<<"$out"; } \
   && ok "a repo listed twice is named from its identity document, or left unnamed" \
   || no "a twice-listed repo went unnamed though its document was readable, or took a forged name"
-# Each member of a batch forging a row for its own rid lists twice, and its document holds the
+# Each member of a batch forging a row for its own rid lists twice, and its document has the
 # forged row after a line break, so only the first line of the description may count. A word
 # per member makes the forged rows differ, as real rids do.
 word=(- gyroscope barometer thermometer altimeter magnetometer hygrometer photodiode
@@ -3773,7 +3779,7 @@ out=$("$SCRIPT" 2>&1)
 # two of five repos, one repo. Single repos next. zrot3 has the strong word in a path too, on a
 # tag, and zfarm2 in a commit subject with an escape sequence, both with history as new as the
 # repo. zrot1 has one in a path but not its name, zbatch1 one in its name alone, and in a
-# stranger's branch. zbatch2's path holds one, but its history is a year older than the repo,
+# stranger's branch. zbatch2's path has one, but its history is a year older than the repo,
 # as a mirror's is. zcode6, the operation's, is left to the identity review.
 build_fixture; assert_isolated
 # The signer, the first nid or else $SIGNER, also signs the commit that creates the document
@@ -3910,7 +3916,7 @@ rc=$?
   && grep -q "#          rad:$CODE4  # c2-panel (c2,panel)" <<<"$out" \
   && grep -qx "#          did:key:$OPS" <<<"$out" \
   && ! grep -q 'WARN no signature on the first identity revision' <<<"$out" \
-  && ! grep -q 'credits to their creator hold no project name' <<<"$out"; } \
+  && ! grep -q 'credits to their creator have no project name' <<<"$out"; } \
   && ok "an identity whose repos read like a malware operation is named for review" \
   || no "rule H missed the operation's identity"
 ! grep -q "$VIC" <<<"$out" \
@@ -3928,17 +3934,17 @@ rc=$?
   && ! grep -q $'\033' <<<"$out" && ! grep -q $'\302\233' <<<"$out"; } \
   && ok "one repo with a strong word in its name and its files or commits is named" \
   || no "rule H missed a single malware repo, or named a mirror or an operation's repo again"
-{ grep -q 'WARN 1 repo(s) hold a strong malware word' <<<"$out" \
+{ grep -q 'WARN 1 repo(s) have a strong malware word' <<<"$out" \
   && grep -qxF '#   rad:zheavy  # keylogger (keylogger; path: keylogger.c)' <<<"$out"; } \
   && ok "a repo with words and evidence but no commit dates to judge by is called out" \
   || no "rule H passed over a repo it could not date without a word, or warned with no evidence"
 grep -qxF "$FARM2"$'\t'"stealer"$'\t'"subject: feat(stealers): save[2J2J results"$'\t'"stealer" \
   "$AUDIT_DIR/last-run/H-malware-repos.tsv" \
-  && ok "last-run/H-malware-repos.tsv holds every single repo named" \
+  && ok "last-run/H-malware-repos.tsv has every single repo named" \
   || no "rule H's single repos did not reach last-run"
 row=$(printf '%s\t2\t3\t%s\tdrainer\twallet_drainers' "$OPS" "$CODE6")
 grep -qxF "$row" "$AUDIT_DIR/last-run/H-malware-identities.tsv" \
-  && ok "last-run/H-malware-identities.tsv holds every repo that matched" \
+  && ok "last-run/H-malware-identities.tsv has every repo that matched" \
   || no "rule H's evidence did not reach last-run"
 # The malware verdicts in the last plan, as "rid verdict" pairs.
 plan_h(){ awk -F'\t' '$5 ~ /^malware-/ { print $1, $5 }' "$AUDIT_DIR/last-run/plan.tsv" \
@@ -3958,7 +3964,7 @@ nosig=$(PATH="$ROOT/nosig:$PATH" "$SCRIPT" 2>&1)
   && ! grep -q 'REVIEW [0-9]* identit' <<<"$nosig"; } \
   && ok "no founder signature checking out at all is called out" \
   || no "rule H went quiet without saying no signature checked out"
-# When no first revision holds a project name, Radicle may have moved it.
+# When no first revision has a project name, Radicle may have moved it.
 mkdir -p "$ROOT/noname"
 printf '#!/bin/sh\ncase "$*" in *xyz.radicle.project*) cat >/dev/null; exit 0 ;; esac\n' \
   > "$ROOT/noname/jq"
@@ -3967,8 +3973,8 @@ chmod +x "$ROOT/noname/jq"
 noname=$(PATH="$ROOT/noname:$PATH" "$SCRIPT" 2>&1)
 { grep -qE 'WARN ([0-9]+) of the \1 repo\(s\) the malware rule \(H\) credits' <<<"$noname" \
   && ! grep -q 'REVIEW [0-9]* identit' <<<"$noname"; } \
-  && ok "no first revision holding a project name is called out" \
-  || no "rule H went quiet without saying no first revision holds a name"
+  && ok "no first revision with a project name is called out" \
+  || no "rule H went quiet without saying no first revision has a name"
 # Under MALWARE_PRUNE=1 every repo the operation's identity is a delegate of is planned,
 # zcode7 too, whose name matched nothing. A single repo stays a review, an undatable one a
 # warning.
@@ -3980,7 +3986,7 @@ want=$(printf '%s %s\n' "$CODE4" malware-op "$CODE6" malware-op zcode7 malware-o
   && grep -q 'REVIEW 2 repos the malware' <<<"$out" \
   && grep -qxF "#        rad:$ROT3  # hvnc-panel (hvnc,panel,loader; path: src/hvnc/client.py)" \
        <<<"$out" \
-  && grep -q 'WARN 1 repo(s) hold a strong malware word' <<<"$out"; } \
+  && grep -q 'WARN 1 repo(s) have a strong malware word' <<<"$out"; } \
   && ok "MALWARE_PRUNE=1 plans an operation's repos and only reports single repos" \
   || no "MALWARE_PRUNE=1 planned the wrong repos (rc=$rc): $(plan_h)"
 # A profile payload buys an operation's repo nothing.
@@ -4255,7 +4261,7 @@ out=$(MALWARE_STRONG_WORDS='stealer|' "$SCRIPT" 2>&1); rc=$?
   || no "MALWARE_STRONG_WORDS='stealer|' did not exit 2 (got $rc)"
 # zhexid23's strong word sits on its branch, and three tags point at trees without one, the
 # first of them sorting ahead of the branch's by hash. With room for one tree, the branch's is
-# the one read. Its path is long and holds the word inside a longer one first, so the line
+# the one read. Its path is long and has the word inside a longer one first, so the line
 # shown is cut around the whole word, near its end.
 long=docs/cryptergui/notes/$(printf 'deep%.0s/' $(seq 16))crypter.c
 fresh_master zhexid23 0 "$long" 'init'
@@ -4291,24 +4297,24 @@ out=$(MALWARE_PRUNE=1 "${NOTTY[@]}" "$SCRIPT" --block-peers --yes </dev/null 2>&
   && ok "a private repo of a named identity is spared, and the identity is not blocked" \
   || no "rule H planned a private repo, or meant to block a delegate of one"
 set_delegate zpriv7 "$(dlg zpriv7)"
-# Blocking an identity goes with pruning its repos, so a run where the ratchet holds rule H
+# Blocking an identity goes with pruning its repos, so a run where the ratchet skips rule H
 # back blocks nobody. Four past runs in which rule H pruned nothing set its limit at 0.
 for i in 1 2 3 4; do past_run "$i"; done
 out=$(RULES=H MALWARE_PRUNE=1 RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply --block-peers \
         --yes </dev/null 2>&1); rc=$?
 rm -f "$AUDIT_DIR"/prune-*.log "$AUDIT_DIR/history.log"
-{ [ "$rc" = 4 ] && grep -q '^# HELD BACK the malware rule (H): ' <<<"$out" \
+{ [ "$rc" = 4 ] && grep -q '^# SKIPPED the malware rule (H): ' <<<"$out" \
   && [ -e "$STORAGE/$CODE4" ] && [ ! -e "$RSP_HOME/.stub_block" ]; } \
-  && ok "a run that holds the malware rule (H) back blocks none of its identities" \
-  || no "rule H blocked an identity while held back (rc=$rc)"
+  && ok "a run that skips the malware rule (H) blocks none of its identities" \
+  || no "rule H blocked an identity while skipped (rc=$rc)"
 # Without --block-peers an applying run prunes the operation's repos and blocks nobody. Each
 # pruned repo is put back, and dropped from keep.txt, for the next run.
 MALWARE_PRUNE=1 RULES=H "${NOTTY[@]}" "$SCRIPT" --apply --yes </dev/null >/dev/null 2>&1
 { [ ! -e "$STORAGE/$CODE4" ] && ! grep -qxF "$OPS" "$RSP_HOME/.stub_block"; } \
   && ok "without --block-peers no identity the malware rule (H) names is blocked" \
   || no "rule H blocked an identity without --block-peers, or pruned nothing"
-mapfile -t held < <(ls "$AUDIT_DIR/quarantine")
-"$SCRIPT" quarantine restore "${held[@]}" >/dev/null 2>&1
+mapfile -t quarantined < <(ls "$AUDIT_DIR/quarantine")
+"$SCRIPT" quarantine restore "${quarantined[@]}" >/dev/null 2>&1
 rm -f "$AUDIT_DIR/keep.txt"
 touch -d "10 days ago" "$STORAGE"/z*
 # A block on the identity that fails still prunes its repos, and makes the run exit 1.
@@ -4321,8 +4327,8 @@ out=$(RSP_BLOCK_NODE_FAIL=1 MALWARE_PRUNE=1 RULES=H "${NOTTY[@]}" "$SCRIPT" --ap
   && ! grep -q '^blocked-malware' "$AUDIT_DIR"/prune-*.log; } \
   && ok "a malware block that fails makes the run exit 1" \
   || no "a failed malware block went unreported in the exit code (rc=$rc)"
-mapfile -t held < <(ls "$AUDIT_DIR/quarantine")
-"$SCRIPT" quarantine restore "${held[@]}" >/dev/null 2>&1
+mapfile -t quarantined < <(ls "$AUDIT_DIR/quarantine")
+"$SCRIPT" quarantine restore "${quarantined[@]}" >/dev/null 2>&1
 rm -f "$AUDIT_DIR/keep.txt" "$AUDIT_DIR"/prune-*.log "$AUDIT_DIR/history.log"
 rm -f "$RSP_HOME/.stub_block"; sed -i "/ $OPS\$/d" "$RSP_HOME/.stub_policy"
 touch -d "10 days ago" "$STORAGE"/z*
@@ -4335,8 +4341,8 @@ out=$(MALWARE_PRUNE=1 RULES=H "${NOTTY[@]}" "$SCRIPT" --apply --block-peers --ye
   && ! grep -q '^blocked-malware' "$AUDIT_DIR"/prune-*.log; } \
   && ok "a block already standing on the identity is not recorded as the malware rule's" \
   || no "rule H recorded a block it did not make (rc=$rc)"
-mapfile -t held < <(ls "$AUDIT_DIR/quarantine")
-"$SCRIPT" quarantine restore "${held[@]}" >/dev/null 2>&1
+mapfile -t quarantined < <(ls "$AUDIT_DIR/quarantine")
+"$SCRIPT" quarantine restore "${quarantined[@]}" >/dev/null 2>&1
 rm -f "$AUDIT_DIR/keep.txt" "$AUDIT_DIR"/prune-*.log "$AUDIT_DIR/history.log"
 rm -f "$RSP_HOME/.stub_block"; sed -i "/ $OPS\$/d" "$RSP_HOME/.stub_policy"
 touch -d "10 days ago" "$STORAGE"/z*
@@ -4389,10 +4395,10 @@ rc=$?
 # and whom its document thanks by did:key, is listed and must not prune it: only the document's
 # delegates count. zpin6 and its delegate are listed; the pin wins, and the delegate is not
 # blocked, which would stop the pinned repo's updates. An unfetched repo id is blocked ahead of
-# it, and so is zbar8, which the quarantine holds too. This node's own identity is listed too, and must be ignored. zcode4 was just written,
+# it, and so is zbar8, which the quarantine has too. This node's own identity is listed too, and must be ignored. zcode4 was just written,
 # as a repo still arriving is, and is pruned anyway. The file ends without a newline and has
 # a CRLF, as hand-edited ones may. A history where no rule plans far above its usual shows
-# the deny list is not held back.
+# the deny list is not skipped.
 build_fixture; assert_isolated
 for i in 1 2 3 4; do past_run "$i" $USUAL_BUT_C stale:20; done
 touch "$STORAGE/zcode4"
@@ -4470,10 +4476,10 @@ out=$(RULES='' MAX_PRUNE_COUNT=1 MAX_PRUNE_GB=0 "${NOTTY[@]}" "$SCRIPT" --apply 
   || no "a deny list longer than the cap stopped the run (rc=$rc)"
 
 # --- copies of denied files: the files deny-files.tsv lists, found again in another repo ---
-# "same" pads with zeros, so every repo given leak.mp4 at 6 MiB holds one blob no other fixture
-# holds. zcode4 has it at its tip, zcode6 only in history, zcode7 beside four times its bytes
+# "same" pads with zeros, so every repo given leak.mp4 at 6 MiB has one blob no other fixture
+# has. zcode4 has it at its tip, zcode6 only in history, zcode7 beside four times its bytes
 # of other files, zpin6 is pinned, and zvictimten has it only where a stranger pushed it. zrot1
-# holds a second listed clip, under COPY_MIN_BYTES. zrot2's listed file is not media, and a
+# has a second listed clip, under COPY_MIN_BYTES. zrot2's listed file is not media, and a
 # stranger pushed zrot1's clip into it, too small to look at.
 build_fixture; assert_isolated
 e_tree zcode4 90 master "leak.mp4:6291456:same" "README.md:100"
@@ -4509,8 +4515,8 @@ plan=$(run)
   && grep -qE $'^zcode4\t6291456\t629[0-9]{4}\t99\t1\trad:zgonesrc\t0$' \
        "$AUDIT_DIR/last-run/deny-copies.tsv" \
   && grep -qx "zcode4"$'\t'"$leak"$'\t6291456' "$AUDIT_DIR/last-run/deny-copy-files.tsv"; } \
-  && ok "a repo holding a listed file is pruned as a copy, and its source is named" \
-  || no "a repo holding a listed file was not pruned as a copy, or its source went unnamed"
+  && ok "a repo with a listed file is pruned as a copy, and its source is named" \
+  || no "a repo with a listed file was not pruned as a copy, or its source went unnamed"
 grep -qE "^zcode6 .* denied-copy " <<<"$plan" \
   && ok "a listed file committed and then deleted still makes a copy" \
   || no "a listed file only in history was missed"
@@ -4533,7 +4539,7 @@ grep -qE "^zcode6 .* denied-copy " <<<"$plan" \
   && ok "a listed file that is not media counts for nothing, and its row is named" \
   || no "a listed text file made a copy, or went unnamed"
 # A file listed from a repo is that repo's own: the source back in storage, its block lifted,
-# is no copy of itself, while another repo holding the file still is.
+# is no copy of itself, while another repo with the file still is.
 cp "$AUDIT_DIR/deny-files.tsv" "$ROOT/deny-files.saved"
 printf '%s\t6291456\trad:zcode4\t2026-10-02\n' "$leak" > "$AUDIT_DIR/deny-files.tsv"
 plan=$(run)
@@ -4551,10 +4557,10 @@ out=$(RULES='' MAX_PRUNE_COUNT=1 "${NOTTY[@]}" "$SCRIPT" --apply \
 for i in 1 2 3 4; do past_run "$i" $USUAL_BUT_C stale:20; done
 plan=$(RATCHET_FLOOR=0 run)
 grep -q '^#          rule denied-copy: 2 repos' <<<"$plan" \
-  && ok "copies far above their usual are held back like a rule" \
+  && ok "copies far above their usual are skipped like a rule" \
   || no "the ratchet did not count copies of denied files"
-# zpoison5 holds the clip too, and this seed saw it before the repo the clip is listed from,
-# so the clip may be zpoison5's own, and the repos holding it are no copies of that source.
+# zpoison5 has the clip too, and this seed saw it before the repo the clip is listed from,
+# so the clip may be zpoison5's own, and the repos with it are no copies of that source.
 e_tree zpoison5 90 master "leak.mp4:6291456:same" "README.md:100"
 # Sets the day the ledger says this seed first saw zgonesrc and zpoison5, in days ago.
 seen_days_ago(){
@@ -4567,8 +4573,8 @@ seen_days_ago 5 20
 plan=$(run)
 { ! grep -qE '^z[^ ]* .* denied-copy ' <<<"$plan" \
   && grep -qxF "#   $leak  first in zpoison5, listed from zgonesrc" <<<"$plan"; } \
-  && ok "a listed file a repo held before its source counts against no repo, and is named" \
-  || no "a file held before its source still made copies, or went unnamed"
+  && ok "a listed file a repo had before its source counts against no repo, and is named" \
+  || no "a file seen before its source still made copies, or went unnamed"
 # A second source seen before zpoison5 shows the clip was here first in that one.
 printf '%s\t6291456\trad:zoldsrc\t2026-10-02\n' "$leak" >> "$AUDIT_DIR/deny-files.tsv"
 printf 'zoldsrc\t%s\n' "$(date -u -d "30 days ago" +%s)" >> "$AUDIT_DIR/first-seen.tsv"
@@ -4660,29 +4666,29 @@ out=$("$SCRIPT" quarantine files zrot2 2>/dev/null); rc=$?
 
 # --- the ratchet: each rule against what that rule usually prunes --- A weekly plan that
 # doubles every month never hits a fixed cap, so the baseline is the past audit logs. Per rule,
-# so one rule's wave holds back only that rule.
+# so one rule's wave skips only that rule.
 build_fixture; assert_isolated
 for i in 1 2 3 4; do past_run "$i" $USUAL_BUT_C; done
 dry=$(RATCHET_FLOOR=0 "$SCRIPT" 2>&1)
-grep -q 'HELD BACK as these rules' <<<"$dry" && grep -q '#          the stale rule (C): ' <<<"$dry" \
+grep -q 'SKIPPED as these rules' <<<"$dry" && grep -q '#          the stale rule (C): ' <<<"$dry" \
   && ! grep -q '#          the junk-name rule (A): ' <<<"$dry" \
-  && ok "a dry run says which rule an unattended apply would hold back" \
-  || no "the dry run did not name the rule the ratchet would hold"
+  && ok "a dry run says which rule an unattended apply would skip" \
+  || no "the dry run did not name the rule the ratchet would skip"
 out=$(RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
-{ [ "$rc" = 4 ] && grep -q '^# HELD BACK the stale rule (C): ' <<<"$out" \
+{ [ "$rc" = 4 ] && grep -q '^# SKIPPED the stale rule (C): ' <<<"$out" \
   && [ -e "$STORAGE/ztwoyr3" ] && [ ! -e "$STORAGE/zjunk1" ]; } \
-  && ok "a rule far over its usual is held back while the rest of the plan is pruned" \
-  || no "the ratchet held the wrong rules, or held the whole run (rc=$rc)"
-grep -q '^# held back: rule C, ' "$AUDIT_DIR"/prune-2*Z.log 2>/dev/null \
+  && ok "a rule far over its usual is skipped while the rest of the plan is pruned" \
+  || no "the ratchet skipped the wrong rules, or skipped the whole run (rc=$rc)"
+grep -q '^# skipped: rule C, ' "$AUDIT_DIR"/prune-2*Z.log 2>/dev/null \
   && ! grep -q $'^ztwoyr3\t' "$AUDIT_DIR"/prune-2*Z.log \
-  && grep -q $'^C\t4\t0\t0$' "$AUDIT_DIR/last-run/held.tsv" \
-  && ok "the audit log and last-run/held.tsv name the held rule, the plan in the log omits it" \
-  || no "the audit log does not say what the ratchet held back"
+  && grep -q $'^C\t4\t0\t0$' "$AUDIT_DIR/last-run/skipped-rules.tsv" \
+  && ok "the audit log and last-run/skipped-rules.tsv name the skipped rule, the plan in the log omits it" \
+  || no "the audit log does not say what the ratchet skipped"
 
 build_fixture; assert_isolated
 for i in 1 2 3 4; do past_run "$i" $USUAL_BUT_C; done
 out=$(RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply --force </dev/null 2>&1); rc=$?
-{ [ "$rc" = 0 ] && [ ! -e "$STORAGE/ztwoyr3" ] && ! grep -q '^# HELD BACK ' <<<"$out"; } \
+{ [ "$rc" = 0 ] && [ ! -e "$STORAGE/ztwoyr3" ] && ! grep -q '^# SKIPPED ' <<<"$out"; } \
   && ok "--force still gets past the history ratchet" \
   || no "--force could not override the ratchet (rc=$rc)"
 
@@ -4691,8 +4697,8 @@ build_fixture; assert_isolated
 for i in 1 2 3 4; do past_run "$i" $USUAL_BUT_C; done
 out=$("${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
 { [ "$rc" = 0 ] && [ ! -e "$STORAGE/ztwoyr3" ]; } \
-  && ok "a rule under RATCHET_FLOOR is never held, however small its usual" \
-  || no "the ratchet held back a handful of repos from a rule that usually prunes none (rc=$rc)"
+  && ok "a rule under RATCHET_FLOOR is never skipped, however small its usual" \
+  || no "the ratchet skipped a handful of repos from a rule that usually prunes none (rc=$rc)"
 
 # Two past runs are too little history to be a baseline.
 build_fixture; assert_isolated
@@ -4702,21 +4708,22 @@ out=$(RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
   && ok "two past runs are not enough history to ratchet against" \
   || no "the ratchet fired on a baseline too thin to mean anything (rc=$rc)"
 
-# A run that held a rule back, or ran with it off, could prune nothing for that rule, so it
+# A run that skipped a rule, or ran with it off, could prune nothing for that rule, so it
 # is no sample of the rule's usual.
 # Counted as zeros, the three of each below would drag C's median of 4 down to 2.
 build_fixture; assert_isolated
 for i in 1 2 3; do past_run "$i" $REST stale:4; done
-for i in 4 5 6; do past_run "$i" $REST held:C; done
+# These logs say "held back", as 0.11.0 wrote them.
+for i in 4 5 6; do past_run "$i" $REST v0.11:C; done
 for i in 7 8 9; do past_run "$i" $REST rules:ABDEFG; done
 out=$(RATCHET_RUNS=9 RATCHET_FACTOR=1 RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply \
         </dev/null 2>&1); rc=$?
 { [ "$rc" = 0 ] && [ ! -e "$STORAGE/ztwoyr3" ]; } \
-  && ok "a run that held a rule, or ran without it, is no sample of what that rule prunes" \
-  || no "held or switched-off runs dragged a rule's usual down to a hold (rc=$rc)"
+  && ok "a run that skipped a rule, or ran without it, is no sample of what that rule prunes" \
+  || no "skipped or switched-off runs dragged a rule's usual down to a skip (rc=$rc)"
 
 # A rule's usual comes from the last runs it could prune in, however far back. Read from the
-# last three runs alone, C would have no sample and be held at the floor.
+# last three runs alone, C would have no sample and be skipped at the floor.
 build_fixture; assert_isolated
 for i in 1 2 3; do past_run "$i" $REST stale:4; done
 for i in 4 5 6; do past_run "$i" $REST rules:ABDEFG; done
@@ -4732,27 +4739,27 @@ build_fixture; assert_isolated
 for i in 1 2 3; do past_run "$i" $REST stale:3; done
 sed -i 's/^zpast[23]/zpast1/' "$AUDIT_DIR"/prune-2026010[23]T000000Z.log
 out=$(RATCHET_FLOOR=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
-{ [ "$rc" = 4 ] && grep -q $'^C\t4\t0\t1$' "$AUDIT_DIR/last-run/held.tsv"; } \
+{ [ "$rc" = 4 ] && grep -q $'^C\t4\t0\t1$' "$AUDIT_DIR/last-run/skipped-rules.tsv"; } \
   && ok "a repo pruned again in a past run does not raise its rule's usual" \
   || no "repeat prunes in past runs set the usual a wave is measured against (rc=$rc)"
 
-# Two samples are no median: after six held weeks and one forced run, C's window holds that
+# Two samples are no median: after six skipped weeks and one forced run, C's window has that
 # forced wave and one ordinary week, and three times their mean would wave the next wave
 # through.
 build_fixture; assert_isolated
-for i in 1 2 3 4 5 6; do past_run "$i" $REST held:C; done
+for i in 1 2 3 4 5 6; do past_run "$i" $REST skipped:C; done
 past_run 7 $REST stale:490
 past_run 8 $REST stale:5
 out=$(RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
 { [ "$rc" = 4 ] && [ -e "$STORAGE/ztwoyr3" ]; } \
-  && ok "a rule with fewer than three samples of its own is held at the floor" \
+  && ok "a rule with fewer than three samples of its own is skipped at the floor" \
   || no "one forced wave set a rule's limit for the next one (rc=$rc)"
 
-# Under disk pressure a held stale (C) rule prunes its biggest repos up to its limit, and that
-# run is a sample of its usual. Held instead, C would be no sample and be held again every
-# pressured run while the disk fills. Two samples of 6 and three held runs leave C at the floor
+# Under disk pressure a skipped stale (C) rule prunes its biggest repos up to its limit, and that
+# run is a sample of its usual. Skipped instead, C would be no sample and be skipped again every
+# pressured run while the disk fills. Two samples of 6 and three skipped runs leave C at the floor
 # of 1, and it plans 4. The run prunes ztwoyr3, the biggest, and makes C's third sample, so the
-# next run's usual is 6 and the 3 left are not held. Rule A, also over its limit, stays held.
+# next run's usual is 6 and the 3 left are not skipped. Rule A, also over its limit, stays skipped.
 build_fixture; assert_isolated
 fakedf="$ROOT/fakedf"; mkdir -p "$fakedf"
 printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n%s\n' \
@@ -4760,7 +4767,7 @@ printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"
 printf '#!/bin/sh\nexit 1\n' > "$fakedf/findmnt"   # so the fake df names the device
 chmod +x "$fakedf/df" "$fakedf/findmnt"
 for i in 1 2; do past_run "$i" stale:6; done
-for i in 3 4 5; do past_run "$i" held:C; done
+for i in 3 4 5; do past_run "$i" skipped:C; done
 head -c 400000 /dev/urandom > "$STORAGE/ztwoyr3/objects/pack/filler"
 head -c 300000 /dev/urandom > "$STORAGE/zheavy/objects/pack/filler"
 pressed="DISK_AWARE=1 PRESSURE_RELAX_PCT=20 PRESSURE_RELAX_GB=0 PRESSURE_CRIT_PCT=0"
@@ -4776,11 +4783,11 @@ log=$(ls "$AUDIT_DIR"/prune-2*Z.log | tail -n 1)
 next=$(env PATH="$fakedf:$PATH" $pressed "$SCRIPT" 2>&1)
 { [ "$rc" = 4 ] && [ "$left" = "zheavy zridin25 zspaced26 zjunk1 zbar8 zhexid23 zhexzero27 " ] \
   && grep -q '^# released under disk pressure: rule C, up to 1 of 4 repos' "$log" \
-  && ! grep -q '^# held back: rule C,' "$log" && grep -q '^# held back: rule A,' "$log" \
+  && ! grep -q '^# skipped: rule C,' "$log" && grep -q '^# skipped: rule A,' "$log" \
   && ! grep -q '#          the stale rule (C): ' <<<"$next" \
   && grep -q '#          the junk-name rule (A): ' <<<"$next"; } \
-  && ok "under disk pressure a held B or C rule prunes its biggest up to its limit, as a sample" \
-  || no "a held stale rule under pressure pruned other than its limit's biggest, or was no sample (rc=$rc, left: $left)"
+  && ok "under disk pressure a skipped B or C rule prunes its biggest up to its limit, as a sample" \
+  || no "a skipped stale rule under pressure pruned other than its limit's biggest, or was no sample (rc=$rc, left: $left)"
 
 # Any spelling of RULES that rule_on accepts is read back the same way from the log.
 build_fixture; assert_isolated
@@ -4792,15 +4799,15 @@ out=$(RATCHET_RUNS=3 RATCHET_FACTOR=1 RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --
   || no "a separated rules list dropped samples for the rules after its first (rc=$rc)"
 
 # The caps are measured on what the ratchet leaves: the 40-repo plan is over a cap of 37, the
-# 36 left once rule C's 4 are held are not, so the rest still goes ahead.
+# 36 left once rule C's 4 are skipped are not, so the rest still goes ahead.
 build_fixture; assert_isolated
 for i in 1 2 3 4; do past_run "$i" $USUAL_BUT_C; done
 out=$(MAX_PRUNE_COUNT=37 RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
 { [ "$rc" = 4 ] && [ -e "$STORAGE/ztwoyr3" ] && [ ! -e "$STORAGE/zjunk1" ]; } \
-  && ok "a held wave does not trip the caps for the rest of the plan" \
-  || no "the caps counted repos the ratchet had already held back (rc=$rc)"
+  && ok "a skipped wave does not trip the caps for the rest of the plan" \
+  || no "the caps counted repos the ratchet had already skipped (rc=$rc)"
 
-# Rotated logs thin the ratchet's baseline, and under three readable logs it holds nothing, so
+# Rotated logs thin the ratchet's baseline, and under three readable logs it skips nothing, so
 # the run says so.
 build_fixture; assert_isolated
 for i in 1 2 3 4; do past_run "$i" $USUAL_BUT_C; done
@@ -4830,14 +4837,14 @@ out=$(MAX_PRUNE_COUNT=1 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
 { [ "$rc" = 3 ] && [ -d "$Q/zexpired" ]; } \
   && ok "a run the caps stop keeps what is in quarantine, expired or not" \
   || no "an aborted run purged the quarantine before stopping (rc=$rc)"
-# A held rule's repos wait in storage, so holding them is no reason to keep the quarantine too.
+# A skipped rule's repos wait in storage, so skipping them is no reason to keep the quarantine too.
 for i in 1 2 3 4; do past_run "$i"; done
 out=$(RATCHET_FLOOR=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1); rc=$?
 { [ "$rc" = 4 ] && [ ! -d "$Q/zexpired" ] && [ -e "$STORAGE/zjunk1" ] \
-  && grep -q 'every verdict in the plan was held back' <<<"$out" \
+  && grep -q 'every rule in the plan was skipped' <<<"$out" \
   && grep -q 'purged 1 repo' <<<"$out"; } \
-  && ok "a run whose whole plan is held back prunes nothing, and still purges what expired" \
-  || no "a fully held run pruned something, or kept the quarantine's expired disk (rc=$rc)"
+  && ok "a run whose whole plan is skipped prunes nothing, and still purges what expired" \
+  || no "a fully skipped run pruned something, or kept the quarantine's expired disk (rc=$rc)"
 
 # The prompt through a pty (needs util-linux `script`). n aborts, y applies.
 if command -v script >/dev/null 2>&1; then
@@ -4855,7 +4862,7 @@ if command -v script >/dev/null 2>&1; then
   # so a prompt promising to reclaim it asks for a wrong yes.
   { grep -q 'quarantine' "$ROOT/n.out" && ! grep -q 'reclaiming' "$ROOT/n.out"; } \
     && ok "the confirmation prompt says quarantine, not reclaim, while quarantine is on" \
-    || no "the apply prompt promised disk the quarantine is still holding"
+    || no "the apply prompt promised disk the quarantine still takes"
 
   # At the critical threshold the run empties the whole quarantine. If that happened before
   # the prompt, answering no would destroy every recovery copy in a run that prunes nothing.
@@ -4869,7 +4876,7 @@ if command -v script >/dev/null 2>&1; then
     && ok "answering no leaves the quarantine standing, critical free-space threshold or not" \
     || no "an aborted run had already emptied the whole quarantine before asking"
 
-  # Rule C would be held back unattended, and a yes is a human signing off on that too.
+  # Rule C would be skipped unattended, and a yes is a human signing off on that too.
   build_fixture; assert_isolated
   for i in 1 2 3 4; do past_run "$i" $USUAL_BUT_C; done
   printf 'y\n' | script -qec \
@@ -4877,7 +4884,7 @@ if command -v script >/dev/null 2>&1; then
     /dev/null >"$ROOT/y.out" 2>&1
   gone=1; for r in zjunk1 zbig2 ztwoyr3 zbar8; do [ -e "$STORAGE/$r" ] && gone=0; done
   [ "$gone" = 1 ] \
-    && ok "interactive --apply + y prunes the plan, rules the ratchet would hold included" \
+    && ok "interactive --apply + y prunes the plan, rules the ratchet would skip included" \
     || no "interactive + y prunes"
 else
   echo "skip - interactive prompt tests (no util-linux 'script' for a pty)"
@@ -4952,8 +4959,8 @@ done
 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 UNDO_MAX_COUNT=0 run >/dev/null
 { [ "$(undo_state zundotiny)" = unblock-later ] && [ "$(undo_state "$PARDONED")" = unblock ] \
   && [ "$(undo_state "$LIFTONE")" = unblock-later ]; } \
-  && ok "UNDO_MAX_COUNT holds back a deleted repo and an UNDO_LIFT one, and not a pardoned one" \
-  || no "UNDO_MAX_COUNT did not hold back a deleted or UNDO_LIFT repo, or held back the pardon"
+  && ok "UNDO_MAX_COUNT keeps blocked a deleted repo and an UNDO_LIFT one, and not a pardoned one" \
+  || no "UNDO_MAX_COUNT did not keep a deleted or UNDO_LIFT repo blocked, or kept the pardon blocked"
 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 UNDO=0 run >/dev/null
 [ -z "$(undo_state zundotiny)" ] \
   && ok "UNDO=0 plans no lift" || no "UNDO=0 still planned a lift"
@@ -5011,7 +5018,7 @@ SCRIPT=$REAL_SCRIPT
 # A late `rad unseed` can delete the block a prune just made. --apply blocks such a repo again
 # (zmissbk), and leaves one a person seeded again (zreseeded), one the undo lifted (zfreedbk),
 # one in keep.txt (zkeptbk), and every repo in a dry run. A block that fails exits 1. A
-# lifted repo pruned again (zagainbk) holds this tool's block again.
+# lifted repo pruned again (zagainbk) has this tool's block again.
 build_fixture; assert_isolated
 undo_log 20000101T000000Z '2026-01-01T00:00:00Z  version=0.8.0  pressure=0%' <<EOF
 $(undo_row zmissbk 2000 junk-name)
@@ -5328,16 +5335,16 @@ stale=$(awk -F'\t' '!/^#/ && $5 == "stale" { print $1 }' "$AUDIT_DIR/last-run/pl
 for r in $stale; do undo_row "$r" 2000 stale; done \
   | undo_log 20260104T000000Z '2026-01-04T00:00:00Z  pressure=0%'
 RATCHET_FLOOR=1 run >/dev/null
-byhand=$(grep -c $'^C\t' "$AUDIT_DIR/last-run/held.tsv")
+byhand=$(grep -c $'^C\t' "$AUDIT_DIR/last-run/skipped-rules.tsv")
 for r in $stale; do printf '# unblocked: rad:%s why=verdict-withdrawn reason=junk-name\n' "$r"
 done | undo_log 20260105T000000Z '2026-01-05T00:00:00Z  pressure=0%'
 RATCHET_FLOOR=1 run >/dev/null
-otherrule=$(grep -c $'^C\t' "$AUDIT_DIR/last-run/held.tsv")
+otherrule=$(grep -c $'^C\t' "$AUDIT_DIR/last-run/skipped-rules.tsv")
 for r in $stale; do
   printf '# unblocked: rad:%s why=verdict-withdrawn reason=size-outlier\n' "$r"
 done | undo_log 20260106T000000Z '2026-01-06T00:00:00Z  pressure=0%'
 RATCHET_FLOOR=1 run >/dev/null
-lifted=$(grep -c $'^C\t' "$AUDIT_DIR/last-run/held.tsv")
+lifted=$(grep -c $'^C\t' "$AUDIT_DIR/last-run/skipped-rules.tsv")
 { [ -n "$stale" ] && [ "$byhand" = 1 ] && [ "$otherrule" = 1 ] && [ "$lifted" = 0 ]; } \
   && ok "the ratchet counts a repo restored by hand or lifted from another rule, not a repeat" \
   || no "the ratchet's exemption for repeats is wrong (by hand: $byhand, other: $otherrule, lifted: $lifted)"
@@ -5550,7 +5557,7 @@ else
 fi
 
 # At the default media floor, a README and one screenshot (the shape of a real false positive,
-# 210 KB) is not a dump, and the smallest dump a real seed held (about 305 KB) still is.
+# 210 KB) is not a dump, and the smallest dump a real seed had (about 305 KB) still is.
 build_fixture; assert_isolated
 e_tree zmediaone 60 master "README.md:75" "shot.png:215000"
 small=$(env -u MEDIA_MIN_BYTES RULES=F "$SCRIPT" 2>&1)
