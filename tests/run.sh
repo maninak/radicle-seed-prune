@@ -821,6 +821,8 @@ sections(){                      # $1 = regex, or "" for all   $2 = index, or 0 
 # row; folding gets its own test. DISK_AWARE=0 lets rules B and C act at any free space,
 # which the host's disk would otherwise decide.
 export DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 MEDIA_MIN_BYTES=20000 PLAN_FULL=1 RULES=ABCDFGH
+# Without sqlite3 the size (B) and stale (C) rules prune nothing, and most sections need them.
+command -v sqlite3 >/dev/null || { echo "ABORT: the suite needs sqlite3" >&2; exit 3; }
 
 # Running less than the whole file in one process:
 #
@@ -970,6 +972,66 @@ plan_e=$(run)
 grep -qE '^ztwoyr3 .* stale ' <<<"$plan_e" \
   && ok "a ref dated far ahead does not keep a repo looking active" \
   || no "a ref dated in the year 3000 shielded a stale repo"
+
+
+build_fixture; assert_isolated
+# --- repos seeded by name --- Under a default policy of "block", which a config that names none
+# has, a repo is in storage because somebody ran `rad seed` for it. The size (B) and stale (C)
+# rules leave it. ztwoyr3 and zridin25 differ only in that row. A row that says "block" keeps
+# nothing.
+printf '%s\n' 'seed rad:zbig2' 'seed rad:ztwoyr3' 'seed rad:zjunk1' 'block rad:zridin25' \
+  > "$RSP_HOME/.stub_policy"
+# Each case is what the listing does, and the cause the run has to give for it.
+path_without "$ROOT/nosqlite" sqlite3
+mkdir -p "$ROOT/badsqlite"
+printf '%s\n' '#!/bin/sh' 'echo "Error: database disk image is malformed" >&2; exit 11' \
+  > "$ROOT/badsqlite/sqlite3"; chmod +x "$ROOT/badsqlite/sqlite3"
+bad=""
+for how in 'RSP_SEED_LIST_FAIL=1|database is locked' 'RSP_SEED_ROW_FAIL=1|1 of the 4 ' \
+           'RSP_SEED_HIDE=ztwoyr3|3 of the 4 ' 'RSP_SEED_HIDE=.|1 of the 4 ' 'RSP_SEED_LOST=ztwoyr3|policies.db is damaged' \
+           "PATH=$ROOT/badsqlite:$PATH|image is malformed" "PATH=$ROOT/nosqlite|sqlite3 is not"; do
+  plan=$(export "${how%|*}"; run)
+  { ! grep -qE '^z.* (size-outlier|stale) ' <<<"$plan" && has "$plan" zjunk1 \
+      && grep -q "^# WARN could not read '.* seed' in full.*: .*${how#*|}" <<<"$plan"; } \
+    || bad="$bad $how"
+done
+# A listing of no policy at all, while the database holds these.
+sed -i '/^block/d' "$RSP_HOME/.stub_policy"
+plan=$(RSP_SEED_HIDE=. run)
+{ ! grep -qE '^z.* (size-outlier|stale) ' <<<"$plan" && grep -q ' 0 of the 3 ' <<<"$plan"; } \
+  || bad="$bad none"
+echo 'block rad:zridin25' >> "$RSP_HOME/.stub_policy"
+[ -z "$bad" ] \
+  && ok "with the seeded repos unreadable, the size (B) and stale (C) rules prune nothing" \
+  || no "the size (B) or stale (C) rule ran without knowing which repos were seeded by name:$bad"
+cp "$CONFIG" "$ROOT/config.saved"
+jq '.node.seedingPolicy.default = "allow"' "$ROOT/config.saved" > "$CONFIG"
+plan=$(PATH=$ROOT/nosqlite run); cp "$ROOT/config.saved" "$CONFIG"
+{ has "$plan" zbig2 && has "$plan" ztwoyr3 && ! grep -q 'could not read' <<<"$plan"; } \
+  && ok "under a default policy of allow, a seeded repo is judged like any other" \
+  || no "a seeding policy spared a repo under a default policy of allow"
+# zspaced26 is stale as well, and seeded only once the plan is made. Colour forced on rad must
+# not hide a row.
+out=$(CLICOLOR_FORCE=1 RSP_SEED_LATE=zspaced26 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "${NOTTY[@]}" "$SCRIPT" --apply \
+        </dev/null 2>&1)
+{ [ -d "$STORAGE/zspaced26" ] && grep -q 'SKIP zspaced26 .*you seeded it by name' <<<"$out" \
+    && ! grep -q 'rad:zspaced26' "$RSP_HOME/.stub_unseed"; } \
+  && ok "a repo seeded by name while a run waits stays in storage" \
+  || no "an apply pruned a repo seeded by name since the scan"
+{ [ -d "$STORAGE/zbig2" ] && [ -d "$STORAGE/ztwoyr3" ] \
+    && [ ! -e "$STORAGE/zridin25" ] && [ ! -e "$STORAGE/zjunk1" ] \
+    && grep -q '^# spared *2 repos you seeded by name' <<<"$out"; } \
+  && ok "an apply leaves a big and a stale repo seeded by name, and says so" \
+  || no "an apply pruned a repo seeded by name as big or stale, or hid that it kept one"
+# The same repo again, but the second listing leaves it out. No log, so the undo lists nothing.
+rm "$AUDIT_DIR"/prune-*.log
+echo 'unseed rad:zspaced26' >> "$RSP_HOME/.stub_policy"
+out=$(RSP_SEED_LATE=zspaced26 RSP_SEED_HIDE=zspaced26 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 \
+        "${NOTTY[@]}" "$SCRIPT" --apply </dev/null 2>&1)
+{ [ -d "$STORAGE/zspaced26" ] && grep -q 'SKIP zspaced26 .*could not check' <<<"$out" \
+    && ! grep -q 'rad:zspaced26' "$RSP_HOME/.stub_unseed"; } \
+  && ok "a short listing right before the first prune keeps every big and stale repo" \
+  || no "an apply pruned a stale repo after a short listing"
 
 
 build_fixture; assert_isolated
@@ -3045,6 +3107,9 @@ else
   # With the block list unreadable the block may be the operator's own, so it stays.
   GIT_DIR="$STORAGE/zbig2" git update-ref -d refs/heads/late; undo_block zbig2
   touch -d '40 days ago' "$STORAGE/zbig2"
+  # The size rule (B) acts without that list only under a default policy of allow.
+  jq '.node.seedingPolicy.default = "allow"' "$CONFIG" > "$ROOT/config.allow"
+  CONFIG="$ROOT/config.allow" \
   PATH="$ROOT/unlock:$PATH" RSP_SEED_LIST_FAIL=1 RULES=B DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 \
     "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
   { GIT_DIR="$STORAGE/zbig2" git rev-parse -q --verify refs/heads/late >/dev/null \

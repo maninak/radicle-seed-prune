@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Test double for `rad`, driven by env: RSP_HOME, RSP_NID, RSP_MANIFEST, RSP_NODE_DOWN,
 # RSP_NO_ROUTING, RSP_NO_LS, RSP_LS_FAIL, RSP_BLOCK_FAIL, RSP_BLOCK_NODE_FAIL, RSP_BLOCK_VANISH,
-# RSP_UNSEED_FAIL, RSP_SEED_LIST_FAIL, RSP_FOLLOW_FAIL.
+# RSP_UNSEED_FAIL, RSP_SEED_LIST_FAIL, RSP_SEED_ROW_FAIL, RSP_SEED_HIDE, RSP_SEED_LOST, RSP_SEED_LATE, RSP_FOLLOW_FAIL.
 # Manifest columns: rid name seeds vis own days size desc
 #
 # Every policy change is also a line in $RSP_HOME/.stub_policy ("block rad:z..."), and the last
@@ -75,16 +75,53 @@ case "$sub" in
     fi
     # A box, one row per repo: "│ rad:z...  <name>  <policy>  <scope> │". Heartwood master
     # leaves the scope off a blocked row; rc.12 prints "all" there, RSP_SEED_SCOPED=1.
-    [ "${RSP_SEED_LIST_FAIL:-0}" = 1 ] && { echo "Error: database is locked" >&2; exit 1; }
-    echo "╭──────────────────────────────╮"
-    echo "│ Repository  Name  Policy  Scope │"
-    [ -r "$RSP_HOME/.stub_policy" ] || exit 0
-    awk -v scoped="${RSP_SEED_SCOPED:-0}" '
+    # Real rad prints its error on stdout.
+    [ "${RSP_SEED_LIST_FAIL:-0}" = 1 ] \
+      && { echo "✗ Error: internal error: database is locked (code 5)"; exit 1; }
+    # The policies as the node's database holds them.
+    if command -v sqlite3 >/dev/null; then
+      mkdir -p "$RSP_HOME/node"; rm -f "$RSP_HOME/node/policies.db"
+      { echo 'pragma synchronous = off; begin;'
+        echo 'create table seeding(id text primary key not null, scope text, policy text) strict;'
+        [ ! -r "$RSP_HOME/.stub_policy" ] || awk '
+          $1 != "unseed" { policy[$2] = $1 } $1 == "unseed" { delete policy[$2] }
+          END { for (r in policy) if (r ~ /^rad:/)
+                  printf "insert into seeding values (\047%s\047, \047all\047, \047%s\047);\n",
+                         r, (policy[r] == "seed") ? "allow" : policy[r] }' "$RSP_HOME/.stub_policy"
+        echo 'commit;'
+      } | sqlite3 "$RSP_HOME/node/policies.db"
+    fi
+    # RSP_SEED_LOST: damage turned this repo's id into another in the table, though not in the
+    # index, so rad lists the other id and the number of rows still fits.
+    lost=${RSP_SEED_LOST:-}
+    if [ -n "$lost" ]; then
+      at=$(grep -abo "rad:$lost" "$RSP_HOME/node/policies.db" | sed -n '1s/:.*//p')
+      printf 9 | dd of="$RSP_HOME/node/policies.db" bs=1 seek=$(( at + 3 + ${#lost} )) \
+        conv=notrunc 2>/dev/null
+    fi
+    # RSP_SEED_HIDE: rad leaves out the seeded repos this regex matches and says nothing, as it
+    # does for a row a damaged database cannot give it.
+    # RSP_SEED_ROW_FAIL=1: rad cannot read the rows of seeded repos, says so 1000 times for
+    # each, so the listing outgrows a pipe, and exits 0.
+    rows=$([ ! -r "$RSP_HOME/.stub_policy" ] || awk -v scoped="${RSP_SEED_SCOPED:-0}" \
+      -v rowfail="${RSP_SEED_ROW_FAIL:-0}" -v hide="${RSP_SEED_HIDE:-}" '
         $1 != "unseed" { policy[$2] = $1 } $1 == "unseed" { delete policy[$2] }
         END { for (r in policy) {
                 scope = (policy[r] == "block" && scoped == 0) ? "" : "all"
-                printf "│ %s  (name)  %s  %s │\n", r, policy[r], scope } }' \
-      "$RSP_HOME/.stub_policy"
+                word = (policy[r] == "seed") ? "allow" : policy[r]
+                if (hide != "" && word == "allow" && r ~ hide) continue
+                if (rowfail == 1 && word == "allow")
+                  for (i = 0; i < 1000; i++) print "✗ Error: Failed to read a seeding policy: bad row"
+                else {
+                  if (r == "rad:'"$lost"'") sub(/.$/, "9", r)
+                  # Forced colour puts escape codes around the id, as real rad does.
+                  if (ENVIRON["CLICOLOR_FORCE"] != "") r = "\033[0m\033[36m" r "\033[0m"
+                  printf "│ %s  (name)  %s  %s │\n", r, word, scope } } }' \
+      "$RSP_HOME/.stub_policy")
+    if [ -z "$rows" ]; then echo "No seeding policies to show."
+    else printf '%s\n' "╭──────────────────────────────╮" "│ Repository  Name  Policy  Scope │" "$rows"; fi
+    # Somebody seeds this repo by name right after the listing.
+    [ -z "${RSP_SEED_LATE:-}" ] || echo "seed rad:$RSP_SEED_LATE" >> "$RSP_HOME/.stub_policy"
     ;;
   unfollow) echo "unfollow ${1:-}" >> "$RSP_HOME/.stub_policy" ;;
   # With no arguments, a box with one row per node: "│ did:key:z...  <alias>  <policy> │".

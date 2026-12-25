@@ -86,6 +86,9 @@
 #       no new commit/COB for > STALE_YEARS_DAYS
 #       AND other-seeds >= MIN_OTHER_SEEDS
 #
+#   Under a default seeding policy other than "allow", rules B and C skip a repo that has a
+#   seeding policy of its own, since the node has it because the operator asked for it.
+#
 #   Rules B and C prune only under disk pressure, while free space is under the relaxed
 #   threshold (see DISK_AWARE below).
 #
@@ -3155,17 +3158,58 @@ nkept_nids=$(wc -l < "$tmp/kept-nids")
   || spared="$spared, $(count "$npardon_here" "known mistake" "known mistakes")"
 header_line spared "$spared"
 
-# The repos this node blocks now, from `rad seed`. rc.12 prints the scope after the
-# policy, so the policy is the column before last; heartwood master omits the scope on a
-# blocked row, so it is the last. Fails when `rad seed` fails, its error in $tmp/seed-err.
+# The repos this node blocks now, from `rad seed`, and those it seeds by a policy of their own.
+# rc.12 prints the scope after the policy, so the policy is the column before last; heartwood
+# master omits the scope on a blocked row, so it is the last. Both fail when `rad seed` fails,
+# with the cause in $tmp/seed-err.
 blocked_now() {
-  "$RAD" seed > "$tmp/seed-list" 2> "$tmp/seed-err" || return 1
+  read_policies || return 1
+  policy_rows | awk '$1 == "block" { print $2 }' | sort -u
+}
+# A repo missing from this list can be pruned, so it also fails unless the node's database is
+# undamaged and has as many rows: heartwood leaves out a row it cannot read and still exits 0.
+seeded_now() {
+  local listed held
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    echo "sqlite3 is not installed, and it checks that the list is whole" > "$tmp/seed-err"
+    return 1
+  fi
+  read_policies || return 1
+  held=$(sqlite3 -init /dev/null -readonly "$RAD_HOME/node/policies.db" ".timeout 10000" \
+           "pragma integrity_check(seeding)" "select count(*) from seeding" \
+           2> "$tmp/seed-err") || return 1
+  if [[ $held != ok$'\n'* ]]; then
+    echo "policies.db is damaged: ${held%%$'\n'*}" > "$tmp/seed-err"
+    return 1
+  fi
+  held=${held#*$'\n'}
+  listed=$(policy_rows | wc -l)
+  if [ "$listed" != "$held" ]; then
+    echo "it lists $listed of the $held policies in policies.db" > "$tmp/seed-err"
+    return 1
+  fi
+  policy_rows | awk '$1 == "allow" { print $2 }' | sort -u
+}
+# `rad seed` into $tmp/seed-list. rad prints its errors on stdout, so on a failure that line goes
+# to $tmp/seed-err. The empty CLICOLOR_FORCE keeps colour codes out of the rows.
+read_policies() {
+  local rc=0 cause
+  CLICOLOR_FORCE="" "$RAD" seed > "$tmp/seed-list" 2> "$tmp/seed-err" || rc=$?
+  [ "$rc" != 0 ] || return 0
+  cause=$(sed -n '/Error:/{s/^[^E]*Error: *//p;q;}' "$tmp/seed-list")
+  if [ -n "$cause" ]; then printf '%s\n' "$cause" > "$tmp/seed-err"
+  elif [ ! -s "$tmp/seed-err" ]; then echo "it exited with $rc" > "$tmp/seed-err"; fi
+  return 1
+}
+# "block <rid>" or "allow <rid>" for each row of $tmp/seed-list.
+policy_rows() {
   awk '/rad:z/ {
          gsub(/│/, " "); n = split($0, f, " "); rid = ""
          for (i = 1; i <= n; i++)
            if (f[i] ~ /^rad:z[1-9A-HJ-NP-Za-km-z]+$/) { rid = substr(f[i], 5); break }
-         if (rid != "" && (f[n] == "block" || f[n - 1] == "block")) print rid }' \
-    "$tmp/seed-list" | sort -u
+         if (rid == "") next
+         print ((f[n] == "block" || f[n - 1] == "block") ? "block" : "allow") " " rid }' \
+    "$tmp/seed-list"
 }
 # 1 when this run cannot tell which quarantined copies are due back, so it purges none.
 undo_blind=0
@@ -5817,6 +5861,33 @@ not_picture_profile() {
 }
 : > "$tmp/profiles-kept"   # rid \t name, for every repo the profile exception kept
 
+# Under a default policy of "block" a repo is in storage because the operator seeded it, so rules
+# B and C leave those with a seeding policy. Without that list they prune nothing. When the scan
+# cannot read it, the audit log leaves them out too, so the ratchet counts the run as no sample.
+seeded_warn() {
+  progress_warn "# WARN could not read '$RAD seed' in full, so the size (B) and stale (C) rules" \
+    "cannot tell which repos you seeded by name, and prune nothing this run:" \
+    "$(head -c 200 "$tmp/seed-err" | LC_ALL=C tr -c '[:print:]' ' ')"
+}
+declare -A SEEDED=()
+: > "$tmp/seeded-kept"   # rid \t name, for every repo rules B and C left for its policy
+if [ "$undo_default" != allow ] && [ "$space_rules" = 1 ] && { rule_on B || rule_on C; }; then
+  if seeded_now > "$tmp/seeded"; then
+    while IFS= read -r r; do SEEDED[$r]=1; done < "$tmp/seeded"
+  else
+    space_rules=0
+    rules_live=${rules_live//[BC]/}
+    [ -n "$rules_live" ] || rules_live=-
+    seeded_warn
+  fi
+fi
+# Asked last in a rule's condition, like not_profile above.
+not_seeded_by_name() {
+  [ -n "${SEEDED[$rid]:-}" ] || return 0
+  seeded_skipped=1
+  return 1
+}
+
 # ---------- classify (map lookups + native bash regex; git only for rule A's import spare)
 : > "$tmp/plan"   # rid \t size \t seeds \t life \t reason \t name \t age_from \t near
 : > "$tmp/check-judged"
@@ -5944,6 +6015,7 @@ while IFS=$'\t' read -r rid sz mt life birth; do
   age_from=$life
   near=""
   profile_skipped=0
+  seeded_skipped=0
   # The map is filled only under MALWARE_PRUNE=1.
   if   rule_on H && [ -n "${MALWARE_OP[$rid]:-}" ]; then
     reason="malware-op"
@@ -5974,14 +6046,15 @@ while IFS=$'\t' read -r rid sz mt life birth; do
     near_age "$life" "$junk_cut"; near_min "$seeds" "$JUNK_MIN_SEEDS" seeds
     near_max "${gap:-0}" "$import_cut" import
   elif rule_on B && [ "$space_rules" = 1 ] && [ "$is_big" = 1 ] \
-       && [ "$life" -lt "$outlier_cut" ] && [ "$seeds" -ge "$eff_seeds" ]; then
+       && [ "$life" -lt "$outlier_cut" ] && [ "$seeds" -ge "$eff_seeds" ] \
+       && not_seeded_by_name; then
     reason="size-outlier"
     near_age "$life" "$outlier_cut"; near_min "$seeds" "$eff_seeds" seeds
     # Both size bars have to be cleared, so the tighter of the two is the one worth reporting.
     if [ "$abscut" -gt "$relcut" ]; then near_min "$sz" "$abscut" size
     else                                 near_min "$sz" "$relcut" size; fi
   elif rule_on C && [ "$space_rules" = 1 ] && [ "$life" -lt "$stale_cut" ] \
-       && [ "$seeds" -ge "$eff_seeds" ] && not_profile; then
+       && [ "$seeds" -ge "$eff_seeds" ] && not_profile && not_seeded_by_name; then
     reason="stale"
     near_age "$life" "$stale_cut"; near_min "$seeds" "$eff_seeds" seeds
   fi
@@ -5998,6 +6071,9 @@ while IFS=$'\t' read -r rid sz mt life birth; do
   fi
   if [ -z "$reason" ] && [ "$profile_skipped" = 1 ]; then
     printf '%s\t%s\n' "$rid" "$name" >> "$tmp/profiles-kept"
+  fi
+  if [ -z "$reason" ] && [ "$seeded_skipped" = 1 ]; then
+    printf '%s\t%s\n' "$rid" "$name" >> "$tmp/seeded-kept"
   fi
   [ -z "$reason" ] && continue
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -6558,6 +6634,16 @@ if [ "$nimports" -gt 0 ]; then
   head -n "$top_evidence" "$tmp/imports" | awk -F'\t' '{printf "#        %-34s %s\n", $1, $2}'
   [ "$nimports" -gt "$top_evidence" ] \
     && echo "#        ...and $((nimports - top_evidence)) more (PLAN_FULL=1 lists them)"
+fi
+# Named, because on a full disk these are the repos the operator could give up.
+nseeded_kept=$(wc -l < "$tmp/seeded-kept")
+if [ "$nseeded_kept" -gt 0 ]; then
+  echo
+  header_line spared "$(count "$nseeded_kept" repo repos) you seeded by name, which the size (B)" \
+                     "or stale (C) rule matched. Run rad unseed <rid> on any you can do without:"
+  head -n "$top_evidence" "$tmp/seeded-kept" | awk -F'\t' '{printf "#        %-34s %s\n", $1, $2}'
+  [ "$nseeded_kept" -gt "$top_evidence" ] \
+    && echo "#        ...and $((nseeded_kept - top_evidence)) more (PLAN_FULL=1 lists them)"
 fi
 # Anybody can publish the profile payload, so a wave of fake profiles has to show here.
 nprofiles=$(wc -l < "$tmp/profiles")
@@ -7344,8 +7430,9 @@ cat "$tmp"/sigrefs.d/* 2>/dev/null \
 # the prompt can take hours. The junk-name (A), size (B) and stale (C) rules prune what nobody
 # pushes to, so new signed refs undo their verdict. The audit log would record those refs as
 # already seen, so the undo would never bring the repo back for them. The refs are compared with
-# those the scan read, since the node packs refs, which hides when each was written. A check
-# that fails keeps the repo. Prints nothing when the plan is still right.
+# those the scan read, since the node packs refs, which hides when each was written. The list of
+# repos seeded by name is read once, before the first prune. A check that fails keeps the repo.
+# Prints nothing when the plan is still right.
 spare_reason() {
   local rid=$1 reason=$2 kept signed
   kept=$(keep_ids) || { echo "$KEEP_FILE cannot be read any more"; return; }
@@ -7360,6 +7447,10 @@ spare_reason() {
     return
   fi
   case $reason in junk-*|size-outlier|stale) ;; *) return ;; esac
+  if [[ $reason != junk-* ]]; then
+    [ "$seeded_blind" = 0 ] || { echo "could not check whether you seeded it by name"; return; }
+    if [ -n "${SEEDED[$rid]:-}" ]; then echo "you seeded it by name since the scan"; return; fi
+  fi
   awk -F'\t' -v rid="$rid" '
       FILENAME == ARGV[1] { if ($1 == rid) seen[$2] = 1; next }
       $0 != "" && !($0 in seen) { new = 1 }
@@ -7367,6 +7458,19 @@ spare_reason() {
       "$tmp/plan-sigrefs" - <<<"$signed" \
     || echo "could not check it for new pushes"
 }
+# Read again, once before the first prune, as somebody who sees a repo in the plan may seed it
+# by name before answering.
+seeded_blind=0
+if [ "$undo_default" != allow ] \
+   && awk -F'\t' '$5 == "size-outlier" || $5 == "stale" { f = 1 } END { exit !f }' \
+          "$tmp/plan.sorted"; then
+  if seeded_now > "$tmp/seeded"; then
+    while IFS= read -r r; do SEEDED[$r]=1; done < "$tmp/seeded"
+  else
+    seeded_blind=1
+    seeded_warn
+  fi
+fi
 deleted=0
 nspared=0
 undated=0

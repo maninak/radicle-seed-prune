@@ -43,7 +43,7 @@ rm rad-prune
 
 - `bash`, `git`, `jq`, `rad`, `awk`, `sed`, `grep`, `find`, `flock`, glibc's `iconv` and coreutils on `PATH`.
 - OpenSSL 3 for the media (F) and malware (H) rules, and `gzip` for the media rule (F). `openssl version` shows which OpenSSL you have. Debian 12, Ubuntu 22.04 and later ship 3.
-- Optional: `sqlite3`, to stop a node whose default seeding policy is `allow` announcing repos that were pruned ([more](#safety-and-recovery)), and to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
+- Optional: `sqlite3` 3.37 or later, to stop a node whose default seeding policy is `allow` announcing repos that were pruned ([more](#safety-and-recovery)), to let the size (B) and stale (C) rules prune under any other default policy, and to lift the block on a repo pruned for inactivity once one of its delegates updates it again ([more](#blocks-the-tool-lifts-on-its-own)).
 - Optional: `btrfs-progs`, to read a btrfs quota on storage ([more](#disk-pressure)).
 
 Run it as the user that owns the Radicle home you want pruned, or set `RAD_HOME` to that home.
@@ -174,7 +174,7 @@ List only the pruned repo's own files, and use a shared list only from someone y
 
 `RULES` selects rules by letter, for example `RULES=BC`. When it is not set, every rule runs. The table below shows what each rule that prunes asks for. The parasite-peer rule (G) only names peers, those who use repos they are not a delegate of as file hosting ([more](#rule-g-parasite-peers)). The malware rule (H) names identities and single repos that look like a malware operation, and prunes only with `MALWARE_PRUNE=1` ([more](#rule-h-malware-operations)).
 
-The size (B) and stale (C) rules prune only under [disk pressure](#disk-pressure), and the output header marks them `idle` until then. Leaving a rule out of `RULES` does not spare the repos it would have matched, since another rule can still prune them.
+The size (B) and stale (C) rules prune only under [disk pressure](#disk-pressure), and the output header marks them `idle` until then. Unless the node's default seeding policy is `allow`, they also skip every repo with a seeding policy of its own, which `rad seed` and `rad clone` set. Leaving a rule out of `RULES` does not spare the repos it would have matched, since another rule can still prune them.
 
 A **profile**, a repo that has a user's name and picture, is skipped by the junk-name (A), stale (C) and media (F) rules while it is small, and by the spam-batch rule (D) if its name is also only digits or hex. The size (B) and malware (H) rules and the deny list judge every profile like any repo.
 
@@ -232,7 +232,7 @@ A btrfs quota on storage's subvolume counts as the disk (needs `btrfs-progs` and
 - **Runaway caps** (`MAX_PRUNE_COUNT`, `MAX_PRUNE_GB`) abort a plan whose rules picked more than either cap. Only `--force` or a `y` at the prompt gets past them, so an unattended run stops even with `--yes`.
 - **Per-rule limit.** An unattended run skips the repos of a rule that plans more than `RATCHET_FLOOR` (20) repos and more than `RATCHET_FACTOR` (3) times the median it pruned over its last `RATCHET_RUNS` (8) applied runs. The other rules go ahead, and the run exits 4. Under disk pressure, the size (B) and stale (C) rules still prune their biggest repos up to that limit. `--force` or a `y` at the prompt gets past it.
 - **Freshness guard.** A repo whose storage directory was written within `FRESH_GUARD_DAYS` (2) is skipped, since a fetch may still be arriving.
-- **A repo that changes while a run scans or waits at the prompt stays.** That is a repo you add to `keep.txt`, one this node pushes to, or, for the junk-name (A), size (B) and stale (C) rules, one a peer pushes to.
+- **A repo that changes while a run scans or waits at the prompt stays.** That is a repo you add to `keep.txt`, one this node pushes to, or, for the junk-name (A), size (B) and stale (C) rules, one a peer pushes to. The size (B) and stale (C) rules also leave one you seed by name, unless the default seeding policy is `allow`.
 - **Empty storage stops the run** with exit 5 if the last run left repos there, because the disk is probably not mounted. Once the node has fetched a repo into the empty directory, a run no longer notices the missing disk. If storage is meant to be empty, run `rad prune --force` once, without `--apply`. If the quarantine still has repos, `--apply` keeps stopping until you restore them or delete them with `quarantine delete <rid>...`.
 - **Unreadable repos stop the run** with exit 5 when more than `MAX_SCAN_FAIL_PCT` (10%) of the repos in storage cannot be read.
 
