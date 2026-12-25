@@ -14,6 +14,8 @@
 # To run several -n at the same time, run one alone first. It builds the fixture they all copy,
 # and two that build it at once delete it under each other.
 #
+# `[ a ] && [ b ]; left=$?` keeps whether the condition held, on purpose.
+# shellcheck disable=SC2319
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT="$HERE/../rad-prune"
@@ -1975,7 +1977,7 @@ out=$(RSP_NO_ROUTING=1 DISK_AWARE=0 "$SCRIPT" 2>&1); rc=$?
 # so what is lost is the newest activity and the repo would read as long abandoned.
 build_fixture; assert_isolated
 mkdir "$ROOT/cutrefs"
-printf '%s\n' '#!/usr/bin/env bash' \
+printf '%s\n' '#!/bin/sh' \
   'case "$GIT_DIR $*" in *zfresh4\ for-each-ref\ --sort*)' \
   '  echo "1500000000 $(printf "%040d" 1) refs/heads/master"; exit 1 ;; esac' \
   "exec $(command -v git) \"\$@\"" > "$ROOT/cutrefs/git"; chmod +x "$ROOT/cutrefs/git"
@@ -2951,7 +2953,7 @@ else
   # Whoever deletes run.lock lets a second run in, which sweeps or writes this same copy.
   if command -v flock >/dev/null 2>&1; then
     mv "$STORAGE/ztwoyr3" "$Q/ztwoyr3"
-    printf '%s\n' '#!/usr/bin/env bash' "$(command -v cp) \"\$@\"; rc=\$?" \
+    printf '%s\n' '#!/bin/sh' "$(command -v cp) \"\$@\"; rc=\$?" \
       "case \"\$*\" in *ztwoyr3.rad-prune) rm -f '$AUDIT_DIR/run.lock' ;; esac" \
       'exit $rc' > "$ROOT/unlock/cp"; chmod +x "$ROOT/unlock/cp"
     PATH="$ROOT/unlock:$PATH" "$SCRIPT" quarantine restore ztwoyr3 >/dev/null 2>&1; rc=$?
@@ -2968,7 +2970,7 @@ else
   # after a push, or a push comes.
   bad=""; side=refs/namespaces/z6Mkside/refs/heads/master
   GIT_DIR="$STORAGE/zbig2" git update-ref $side master
-  printf '%s\n' '#!/usr/bin/env bash' \
+  printf '%s\n' '#!/bin/sh' \
     "if [ -e '$ROOT/failgit' ] && [ \"\$GIT_DIR\" = '$STORAGE/zbig2' ]; then rm '$ROOT/failgit'; exit 1; fi" \
     "exec $(command -v git) \"\$@\"" > "$ROOT/unlock/git"; chmod +x "$ROOT/unlock/git"
   for when in copied failed lost nogit named; do
@@ -2981,7 +2983,7 @@ else
       nogit)  push="$push; : > '$ROOT/failgit'" ;;
     esac
     [ "$both" = 0 ] || rm -f "$ROOT/unlock/cp"
-    printf '%s\n' '#!/usr/bin/env bash' "$(command -v $tool) \"\$@\"; rc=\$?" \
+    printf '%s\n' '#!/bin/sh' "$(command -v $tool) \"\$@\"; rc=\$?" \
       "case \"\$*\" in $at) $push; $end ;; esac" 'exit $rc' > "$ROOT/unlock/$tool"
     chmod +x "$ROOT/unlock/$tool"
     # A red pass may have moved it.
@@ -3018,7 +3020,7 @@ else
   rm -rf "$Q/zbig2"
   # An original that vanishes once the copy has its name, as when somebody deletes it, is no push.
   mkdir "$ROOT/vanish"; mv "$STORAGE/zfresh4" "$Q/"
-  printf '%s\n' '#!/usr/bin/env bash' "$(command -v mv) \"\$@\"; rc=\$?" \
+  printf '%s\n' '#!/bin/sh' "$(command -v mv) \"\$@\"; rc=\$?" \
     "case \"\$*\" in *zfresh4.rad-prune*storage/zfresh4) rm -rf '$Q/zfresh4' ;; esac" \
     'exit $rc' > "$ROOT/vanish/mv"; chmod +x "$ROOT/vanish/mv"
   PATH="$ROOT/vanish:$PATH" "$SCRIPT" quarantine restore zfresh4 >/dev/null 2>&1
@@ -3038,7 +3040,7 @@ else
   # Without flock nothing keeps a second command out while a copy is under way. Here a purge
   # runs just after the copy of zhexid23 is complete, before it has its name.
   path_without "$ROOT/noflock" flock cp
-  printf '%s\n' '#!/usr/bin/env bash' "$(command -v cp) \"\$@\"; rc=\$?" \
+  printf '%s\n' '#!/bin/sh' "$(command -v cp) \"\$@\"; rc=\$?" \
     "case \"\$*\" in *zhexid23.rad-prune) '$SCRIPT' quarantine purge ;; esac" \
     'exit $rc' > "$ROOT/noflock/cp"; chmod +x "$ROOT/noflock/cp"
   head_was=$(GIT_DIR="$STORAGE/zhexid23" git rev-parse master)
@@ -3093,7 +3095,7 @@ for sig in KILL TERM; do
   build_fixture; assert_isolated
   mkdir "$ROOT/killshim"
   whom='$PPID'; [ "$sig" = KILL ] || whom='-- -$(ps -o pgid= $$ | tr -d " ")'
-  printf '%s\n' '#!/usr/bin/env bash' \
+  printf '%s\n' '#!/bin/sh' \
     "case \"\$*\" in *storage/zjunk1*quarantine*) kill -$sig $whom; sleep 1; exit 1 ;; esac" \
     "exec $(command -v mv) \"\$@\"" > "$ROOT/killshim/mv"; chmod +x "$ROOT/killshim/mv"
   # The braces catch bash's own "Killed" line.
@@ -3111,7 +3113,7 @@ done
 # dies right after moving it.
 build_fixture; assert_isolated
 touch -d "40 days ago" "$STORAGE/zjunk1"; mkdir "$ROOT/killshim"
-printf '%s\n' '#!/usr/bin/env bash' "$(command -v mv) \"\$@\"; rc=\$?" \
+printf '%s\n' '#!/bin/sh' "$(command -v mv) \"\$@\"; rc=\$?" \
   'case "$*" in *storage/zjunk1*quarantine/zjunk1) kill -KILL $PPID; sleep 1 ;; esac' \
   'exit $rc' > "$ROOT/killshim/mv"; chmod +x "$ROOT/killshim/mv"
 { PATH="$ROOT/killshim:$PATH" RULES=A setsid -w "$SCRIPT" --apply </dev/null; } >/dev/null 2>&1
@@ -3122,7 +3124,7 @@ RULES=H DISK_AWARE=0 "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1;
   || no "a repo quarantined by a run killed right after the move was purged by the next (left=$left rc=$rc)"
 # A move that fails leaves the date alone, or the repo would pass for one still arriving.
 touch -d "40 days ago" "$STORAGE/zbar8"; was=$(stat -c %Y "$STORAGE/zbar8")
-printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in *storage/zbar8*) exit 1 ;; esac' \
+printf '%s\n' '#!/bin/sh' 'case "$*" in *storage/zbar8*) exit 1 ;; esac' \
   "exec $(command -v mv) \"\$@\"" > "$ROOT/killshim/mv"
 PATH="$ROOT/killshim:$PATH" RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1; rc=$?
 { [ "$rc" = 1 ] && [ "$(stat -c %Y "$STORAGE/zbar8")" = "$was" ]; } \
@@ -3133,7 +3135,7 @@ PATH="$ROOT/killshim:$PATH" RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >
 build_fixture; assert_isolated
 RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
 printf 'zjunk1\n' > "$AUDIT_DIR/keep.txt"; mkdir "$ROOT/killshim"
-printf '%s\n' '#!/usr/bin/env bash' "$(command -v mv) \"\$@\"; rc=\$?" \
+printf '%s\n' '#!/bin/sh' "$(command -v mv) \"\$@\"; rc=\$?" \
   'case "$*" in *quarantine/zjunk1*storage/zjunk1*) kill -KILL $PPID; sleep 1 ;; esac' \
   'exit $rc' > "$ROOT/killshim/mv"; chmod +x "$ROOT/killshim/mv"
 { PATH="$ROOT/killshim:$PATH" RULES=A setsid -w "$SCRIPT" --apply </dev/null; } >/dev/null 2>&1
@@ -3164,7 +3166,7 @@ RULES=A "${NOTTY[@]}" "$SCRIPT" --apply </dev/null >/dev/null 2>&1
 # rad makes those changes when the run lists the blocks, after the scan.
 build_fixture; assert_isolated
 cat > "$ROOT/bin/rad-late" <<'LATE'
-#!/usr/bin/env bash
+#!/bin/sh
 if [ "$*" = seed ] && [ -d "$RSP_HOME/prune-audit/last-run" ] && [ ! -e "$RSP_HOME/.late" ]; then
   : > "$RSP_HOME/.late"
   echo zjunk1 >> "$RSP_HOME/prune-audit/keep.txt"
@@ -3179,7 +3181,7 @@ exec "$RSP_HOME/../bin/rad" "$@"
 LATE
 chmod +x "$ROOT/bin/rad-late"
 mkdir "$ROOT/deadcheck"
-printf '%s\n' '#!/usr/bin/env bash' \
+printf '%s\n' '#!/bin/sh' \
   'case "$*" in *rid=zbig2*plan-sigrefs*) kill -KILL $PPID; sleep 1 ;; esac' \
   "exec $(command -v awk) \"\$@\"" > "$ROOT/deadcheck/awk"; chmod +x "$ROOT/deadcheck/awk"
 PATH="$ROOT/deadcheck:$PATH" RAD="$ROOT/bin/rad-late" RULES=ABC DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 \
@@ -3244,7 +3246,7 @@ build_fixture; assert_isolated
 RULES=A "${NOTTY[@]}" "$SCRIPT" >/dev/null 2>&1
 count_was=$(cat "$AUDIT_DIR/last-run/storage.tsv")
 cat > "$ROOT/bin/rad-unmounts" <<'GONE'
-#!/usr/bin/env bash
+#!/bin/sh
 if [ "$1 ${2:-}" = "node routing" ]; then
   mv "$RSP_HOME/storage" "$RSP_HOME/unmounted"; mkdir "$RSP_HOME/storage"
 fi
@@ -5169,7 +5171,7 @@ for how in unseed move list nodedb log; do
     undo_row zbwid9 2000 media-dump | undo_log 20000101T000000Z '2026-01-01T00:00:00Z  pressure=0%'
     undo_block zbwid9
   fi
-  printf '%s\n' '#!/usr/bin/env bash' 'case "$*" in *quarantine/zbwid9*storage/zbwid9) exit 1 ;; esac' \
+  printf '%s\n' '#!/bin/sh' 'case "$*" in *quarantine/zbwid9*storage/zbwid9) exit 1 ;; esac' \
     "exec $(command -v mv) \"\$@\"" > "$ROOT/nomove/mv"; chmod +x "$ROOT/nomove/mv"
   how_env=(X=1)
   case $how in
@@ -5424,7 +5426,7 @@ else
   # time, as the real one does, because the size walk's workers share one file.
   mv "$STORAGE/zbar8" "$Q/"; touch "$Q/zbar8"
   touch -d '40 days ago' "$Q/zbwid9"; mkdir "$ROOT/bigdu"
-  printf '%s\n' '#!/usr/bin/env bash' \
+  printf '%s\n' '#!/bin/sh' \
     "$(command -v du) \"\$@\" | awk -F'\t' -v OFS='\t' '\$2 ~ /quarantine.zbwid9\$/ { \$1 += 4e9 } { print; fflush() }'" \
     > "$ROOT/bigdu/du"
   printf '#!/bin/sh\necho h; echo "fake 97656250 87890625 9765625 90%% /"\n' > "$ROOT/bigdu/df"

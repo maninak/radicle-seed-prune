@@ -110,7 +110,7 @@
 
           # The source script against the suite's own fixture and `rad` stub. Not the installed
           # one, whose own PATH line would hide every tool the suite shims or removes.
-          tests = pkgs.runCommand "rad-prune-tests" { nativeBuildInputs = runtimeDeps pkgs ++ [ pkgs.shellcheck ]; } ''
+          tests = pkgs.runCommand "rad-prune-tests" { nativeBuildInputs = runtimeDeps pkgs ++ [ pkgs.procps pkgs.shellcheck ]; } ''
             cp -r ${self} src && chmod -R u+w src && cd src
             patchShebangs rad-prune tests
             # The builder ignores SIGPIPE, and a git that is not killed by a closed pipe fails
