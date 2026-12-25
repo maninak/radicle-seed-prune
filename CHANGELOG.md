@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format is based on 
 
 - **The size (B) and stale (C) rules no longer prune a repo you seeded by name**, with `rad seed` or `rad clone`, unless the node's default seeding policy is `allow` ([details](./README.md#rules)). Under any other default they now need `sqlite3`. They free less on a full disk now, so each run names the repos they left, and you can `rad unseed` any you can do without. A repo pruned before this release stays blocked until you [bring it back](./README.md#undoing-a-prune).
 - **The media rule (F) now counts all the media on the branches of a repo's delegates**, so it may prune a repo it used to keep.
+- **Repos whose refs git cannot date no longer count towards the limit that stops a run with exit 5.** They stay in storage, as before, and each run names them.
 
 ## [0.11.0] - 2026-12-25
 

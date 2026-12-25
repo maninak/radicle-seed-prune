@@ -140,7 +140,7 @@ A repo is pruned when a [rule](#rules) matches it, the [deny list](#deny-list) n
 | Your own repos  | `rad ls`, or this node's signed refs in the repo      |
 | Kept repos      | `$AUDIT_DIR/keep.txt`, one repo id per line ([more](#quarantine)) |
 | Freshly written | storage dir modified within `FRESH_GUARD_DAYS`        |
-| Unknown age     | no readable refs                                      |
+| Unknown age     | no readable refs, or refs git cannot date             |
 | Unreadable      | hit an error when reading the repo                    |
 
 ### Deny list

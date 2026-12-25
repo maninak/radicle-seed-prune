@@ -2225,6 +2225,36 @@ for r in zjunk1 zbig2 zbar8; do chmod 755 "$STORAGE/$r"; done
   && ok "blind scan aborts instead of reporting a small plan" \
   || no "blind scan aborts (got exit $rc)"
 
+# --- a malformed commit is no blind scan --- git reads the repo and names the commit it cannot
+# parse, so three such repos leave a run going, and out of the plan. An object that is gone is
+# a broken disk's sign, and still stops it.
+for r in zjunk1 zbig2 zbar8; do
+  GIT_DIR="$STORAGE/$r" git cat-file commit master | sed '1a parent x' \
+    | GIT_DIR="$STORAGE/$r" git hash-object -t commit -w --literally --stdin \
+    > "$STORAGE/$r/refs/heads/malformed"
+  touch -d "10 days ago" "$STORAGE/$r"
+done
+out=$(DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 MAX_SCAN_FAIL_PCT=1 "$SCRIPT" 2>&1); rc=$?
+{ [ "$rc" = 0 ] && grep -q '^# skipped .*3 with a malformed commit or tag' <<<"$out" \
+    && grep -q "^# WARN 3 of $NREPOS repos have a malformed commit or tag" <<<"$out" \
+    && grep -qx '#   rad:zjunk1' <<<"$out" \
+    && grep -q '# PLAN ' <<<"$out" && has "$out" ztwoyr3 \
+    && ! has "$out" zjunk1 && ! has "$out" zbig2 && ! has "$out" zbar8; } \
+  && ok "repos with a malformed commit are left alone and named, and the run goes on" \
+  || no "repos with a malformed commit stopped the run, or were planned (got exit $rc)"
+for r in zjunk1 zbig2 zbar8; do
+  echo 1234567890123456789012345678901234567890 > "$STORAGE/$r/refs/heads/malformed"
+  touch -d "10 days ago" "$STORAGE/$r"
+done
+out=$(DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 MAX_SCAN_FAIL_PCT=1 "$SCRIPT" 2>&1); rc=$?
+for r in zjunk1 zbig2 zbar8; do
+  rm "$STORAGE/$r/refs/heads/malformed"; touch -d "10 days ago" "$STORAGE/$r"
+done
+{ [ "$rc" = 5 ] && grep -q ' 3 with no readable refs\.' <<<"$out" \
+    && ! grep -q '# PLAN ' <<<"$out"; } \
+  && ok "repos with a missing commit stop the run" \
+  || no "repos with a missing commit gave a plan (got exit $rc)"
+
 # --- a walk in the scan can fail mid-flight without ending the run --- A busy seed
 # changes under find, and a failing find must not end the run before it prints anything.
 shimdir="$ROOT/shim"; mkdir -p "$shimdir"
