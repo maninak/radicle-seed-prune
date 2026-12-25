@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format is based on 
 
 - **A rule that an unattended run leaves out is now called skipped, no longer held back.** `last-run/held.tsv` is now `last-run/skipped-rules.tsv`, with the same columns. The output says `SKIPPED` where it said `HELD BACK`, the run's log says `# skipped: rule`, and `quarantine list` heads its days column `DAYS`. Logs from 0.11.0 and older are still read.
 
+### Fixed
+
+- **The media rule (F) now counts all the media on the branches of a repo's delegates**, so it may prune a repo it used to keep.
+
 ## [0.11.0] - 2026-12-25
 
 ### Changed

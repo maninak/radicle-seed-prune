@@ -4426,10 +4426,11 @@ for d; do
         case " $dids " in (*" $nid "*) ;; (*) continue ;; esac ;;
       *) continue ;;
     esac
-    case $ref in
-      */refs/cobs/*)                cobs+=("$ref") ;;
-      */refs/heads/*|*/refs/tags/*) ours+=("$ref^{tree}"); tips+=("$ref^{tree}") ;;
-      *)                            ours+=("$ref^{tree}") ;;
+    # Matched from the start of the peer's own ref, since a branch name may contain "/refs/cobs/".
+    case ${ref#refs/namespaces/*/} in
+      refs/cobs/*)              cobs+=("$ref") ;;
+      refs/heads/*|refs/tags/*) ours+=("$ref^{tree}"); tips+=("$ref^{tree}") ;;
+      *)                        ours+=("$ref^{tree}") ;;
     esac
   done
   if [ "${#ours[@]}" = 0 ] && [ "${#cobs[@]}" = 0 ]; then

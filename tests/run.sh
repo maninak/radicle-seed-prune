@@ -1327,6 +1327,15 @@ plan_fx=$(MEDIA_EXTS='bin' run)
 { grep -qE "^zmediabin .*media-dump" <<<"$plan_fx" && ! has "$plan_fx" "zmediaone"; } \
   && ok "MEDIA_EXTS decides what counts as media, both ways" || no "MEDIA_EXTS is vacuous"
 
+# A delegate's branch is a branch whatever its name spells, here an issue's ref path. Read as an
+# issue it is unsigned, so its clip would not count.
+e_tree zcode4 60 master "notes.txt:100"
+e_tree zcode4 60 "refs/namespaces/$(dlg zcode4)/refs/heads/a/refs/cobs/b" "clip.mp4:40000"
+plan_fb=$(RULES=F run)
+grep -qE "^zcode4 .*media-dump" <<<"$plan_fb" \
+  && ok "media on a delegate's branch counts when the branch is named like an issue" \
+  || no "a delegate's branch named like an issue hid its media"
+
 # Rule F may prune the last copy we know of: its evidence is what the repo itself has.
 grep -qE "^zmediazero .*media-dump" <<<"$plan" \
   && ok "a media dump no other node seeds is pruned by default" \
