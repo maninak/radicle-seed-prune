@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test double for `rad`, driven by env: RSP_HOME, RSP_NID, RSP_MANIFEST, RSP_NODE_DOWN,
+# Test double for `rad`, driven by env: RSP_HOME, RSP_NID, RSP_MANIFEST, RSP_NODE_STALLED,
 # RSP_NO_ROUTING, RSP_NO_LS, RSP_LS_FAIL, RSP_BLOCK_FAIL, RSP_BLOCK_NODE_FAIL, RSP_BLOCK_VANISH,
 # RSP_UNSEED_FAIL, RSP_SEED_LIST_FAIL, RSP_SEED_ROW_FAIL, RSP_SEED_HIDE, RSP_SEED_LOST, RSP_SEED_LATE, RSP_FOLLOW_FAIL.
 # Manifest columns: rid name seeds vis own days size desc
@@ -44,7 +44,8 @@ case "$sub" in
           done < "$RSP_MANIFEST"
         fi
         ;;
-      status) [ "${RSP_NODE_DOWN:-0}" = 1 ] && exit 1 || exit 0 ;;
+      # Real rad exits 0 on a stopped node, and 1 on a running one that does not answer.
+      status) [ "${RSP_NODE_STALLED:-0}" = 1 ] && exit 1 || exit 0 ;;
     esac
     ;;
   # A block that fails is what an apply against a node that has gone away looks like, and the

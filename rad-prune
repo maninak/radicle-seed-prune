@@ -2966,13 +2966,15 @@ fi
 # One more walk over storage, only when there is something to find.
 if [ -s "$tmp/deny-oid-list" ]; then progress_phases=$((progress_phases + 1)); fi
 
-# With no reachable node the exclusion sets and seed counts come back empty. Under --apply
-# that risks deleting own and pinned repos; a dry run would plan zero repos, hiding that it
-# saw nothing. So abort in both modes.
+# A plan made from partial answers can take in this node's own repos or leave out what should
+# go, so a failed answer stops a dry run too.
 mode=${run_mode,,}
-# A check needs no live node: rad answers ls and self from disk.
+# Status passes on a stopped node, where rad works from disk, and fails on a running one whose
+# main loop is stuck. There each unseed times out, stays queued and later deletes the block,
+# so the node may fetch the pruned repo again. A check prunes nothing, so it goes on.
 [ "$CMD" = check-mine ] || "$RAD" node status >/dev/null 2>&1 \
-  || { echo "# ABORT($mode): node unreachable via '$RAD' (home=$RAD_HOME)." >&2; exit 5; }
+  || { echo "# ABORT($mode): '$RAD node status' failed (home=$RAD_HOME). A node that runs but" \
+            "does not answer can undo a block, so restart it first." >&2; exit 5; }
 [ -n "$OUR_NID" ] \
   || { echo "# ABORT($mode): no NID from '$RAD' (home=$RAD_HOME)." >&2; exit 5; }
 # A malformed NID matches none of this node's signed refs, so its own repos could be planned.

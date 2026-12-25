@@ -1676,11 +1676,11 @@ out=$("$SCRIPT" check-mine --apply 2>&1); rc=$?
   && ok "check refuses --apply" || no "check took --apply (rc=$rc)"
 # With the dumps and the batch member unlisted, nothing of ours is pruned, though zpriv7
 # quotes zmediaone, whose identity still names this node. None of these fail the check:
-# an unjudged repo, an empty routing table (a seed's count is not this node's), a stopped
-# node (rad reads what a check needs from disk).
+# an unjudged repo, an empty routing table (a seed's count is not this node's), a node
+# that does not answer (rad reads what a check needs from disk).
 awk -F'\t' -v OFS='\t' '$1 ~ /^(zmediaone|zmediafresh|zspam1|zjunk1)$/ { $5 = 0 } 1' \
   "$RSP_MANIFEST" > "$ROOT/manifest.new" && mv "$ROOT/manifest.new" "$RSP_MANIFEST"
-out=$(RSP_NO_ROUTING=1 RSP_NODE_DOWN=1 "$SCRIPT" check-mine 2>/dev/null); rc=$?
+out=$(RSP_NO_ROUTING=1 RSP_NODE_STALLED=1 "$SCRIPT" check-mine 2>/dev/null); rc=$?
 { [ "$rc" = 0 ] && grep -qxE 'ok +pinnedproj +rad:zpin6' <<<"$out"; } \
   && ok "check exits 0 when no repo of yours would be pruned" \
   || no "check flagged a clean set of repos (rc=$rc)"
@@ -2356,11 +2356,11 @@ grep -qx "# \[1/[0-9]*\] sizes  *128 of $NREPOS repos, [0-9]*s elapsed, last don
   && ok "a phase stuck on one repo says how long instead of a time left" \
   || no "a phase stuck on one repo kept showing a time left"
 
-# --- fail-safe: node down aborts --apply before touching anything ---
-out=$(RSP_NODE_DOWN=1 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "$SCRIPT" --apply 2>&1); rc=$?
+# --- fail-safe: a node that does not answer aborts --apply before touching anything ---
+out=$(RSP_NODE_STALLED=1 DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 "$SCRIPT" --apply 2>&1); rc=$?
 { [ "$rc" = 5 ] && ! grep -q '# PLAN ' <<<"$out"; } \
-  && ok "node-down aborts --apply (exit 5, no plan)" \
-  || no "node-down aborts --apply (got exit $rc)"
+  && ok "a node that does not answer aborts --apply (exit 5, no plan)" \
+  || no "a node that does not answer did not abort --apply (got exit $rc)"
 
 # --- apply: non-interactive (cron path) applies; interactive prompt (pty) obeys y/N ---
 build_fixture; assert_isolated                    # fresh fixture before the tests that delete
