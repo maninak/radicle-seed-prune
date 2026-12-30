@@ -33,9 +33,9 @@
 #     - private repos       (rad ls --private, or the identity document says private)
 #     - our own repos       (rad ls, or this node has signed refs in the repo)
 #     - freshly written     (storage dir mtime within FRESH_GUARD_DAYS; in-flight fetch)
-#     - unknown age         (no readable refs, counted against MAX_SCAN_FAIL_PCT, since a
-#                            whole storage of it is a broken scan. Or a malformed commit or
-#                            tag, which leaves git no dates to list)
+#     - unknown age         (no readable refs, or one points at a missing or damaged object.
+#                            Counted against MAX_SCAN_FAIL_PCT, since a whole storage of it
+#                            is a broken scan)
 #     - kept                (one rid per line in AUDIT_DIR/keep.txt, written by "quarantine
 #                            restore". A did:key: line clears an identity of rule H but
 #                            keeps none of its repos)
@@ -65,7 +65,7 @@
 #       AND no new commit/COB for > JUNK_STALE_DAYS
 #       AND other-seeds >= JUNK_MIN_SEEDS   (default 1: never prune the last copy on a guess)
 #       AND its history starts no more than IMPORT_SPARE_DAYS before its `rad init`
-#           (a repo whose commit dates do not read counts as not imported, with a WARN)
+#           (a repo whose commit dates do not read is left alone too, with a WARN)
 #     A/junk-id:   the name is NOTHING BUT a random hex id (08a25d0f666d)
 #       AND no new commit/COB for > JUNK_STALE_DAYS
 #       AND other-seeds >= JUNK_ID_MIN_SEEDS  (default 0: may prune the last copy we know of)
@@ -4052,32 +4052,57 @@ repos_to_read() {                 # $1 = file listing rids the cache already ans
   printf 'profiles=%q\n' "$tmp/profiles"
   printf 'sigrefs_dir=%q\n' "$tmp/sigrefs.d"
   printf 'oversized=%q\n' "$tmp/oversized"; printf 'unread=%q\n' "$tmp/life-unread"
-  printf 'malformed=%q\n' "$tmp/malformed"
   printf 'headless_dir=%q\n' "$tmp/headless.d"; cat <<'LIFE'
 # The ref listing goes to a file, since one real repo has 152k refs. It is read for the dates
 # and signed refs, and again for the run cache fingerprint. One cut short, as by a full disk,
-# lacks the newest dates, so it is emptied and the repo's age is unknown.
-# git refuses to sort by date over one malformed commit or tag, so then the refs are listed
-# without dates. The repo is noted as malformed only when git says it read the object and could
-# not parse it. An object it could not read counts against the scan guard.
-t=$(mktemp) && e=$(mktemp) || exit 1
-trap 'rm -f "$t" "$e"' EXIT
+# may lack the newest dates, so it is emptied and the repo's age is unknown.
+t=$(mktemp) && objects=$(mktemp) && dates=$(mktemp) || exit 1
+trap 'rm -f "$t" "$objects" "$dates"' EXIT
+
+# Writes to $dates the date of every commit and tag that the refs listed in $t point at. It
+# reads the raw text of each, so one git cannot parse still gives its date.
+# It fails when an object is missing or unreadable, because the newest date may be in that one.
+# Lines are cut short, because mawk takes minutes over a commit message that is one 100 MB line.
+read_raw_dates() (                # $1 = repo dir
+  set -o pipefail
+  export GIT_DIR="$1"
+  cut -d' ' -f2 "$t" | sort -u | git cat-file --batch-check='%(objecttype) %(objectname)' \
+    > "$objects" 2>/dev/null || exit 1
+  grep -q ' missing$' "$objects" && exit 1
+  awk '$1 == "commit" || $1 == "tag" { print $2 }' "$objects" \
+    | git cat-file --batch 2>/dev/null \
+    | LC_ALL=C cut -b 1-4096 \
+    | LC_ALL=C awk '
+        # An object starts with "<id> <type> <size>". Its headers end at the first empty line.
+        /^[0-9a-f]+ (commit|tag) [0-9]+$/     { in_headers = 1; next }
+        $0 == ""                              { in_headers = 0 }
+        # "committer <name> <<email>> <date> <timezone>"
+        in_headers && /^(committer|tagger) /  {
+          sub(/^.*>/, "")
+          if ($1 ~ /^[1-9][0-9]*$/) print $1 }' > "$dates"
+)
+
 for d; do
-  if ! GIT_DIR="$d" git for-each-ref --sort=creatordate \
-         --format='%(creatordate:unix) %(objectname) %(refname)' 2> "$e" > "$t"; then
-    if GIT_DIR="$d" git for-each-ref --format='- %(objectname) %(refname)' 2>/dev/null > "$t"
-    then
-      grep -q '^fatal: parse_object_buffer failed on ' "$e" \
-        && printf '%s\n' "${d##*/}" >> "$malformed"
-    else : > "$t"; printf '%s\n' "${d##*/}" >> "$unread"; fi
+  # Not sorted by date, because git then stops at a date before 1970, which any peer can push.
+  if ! GIT_DIR="$d" git for-each-ref \
+         --format='%(creatordate:unix) %(objectname) %(refname)' 2>/dev/null > "$t"; then
+    # git lists no dates at all over one commit or tag it cannot parse, which any peer can push
+    # too. So the refs are listed without dates, and the dates are read from the raw objects.
+    # The last line, "undated", stands for a repo that has none (see "u" below).
+    listed=yes
+    if ! GIT_DIR="$d" git for-each-ref --format='- %(objectname) %(refname)' 2>/dev/null > "$t"
+    then listed=no
+    elif read_raw_dates "$d"; then
+      { cat "$dates" && echo undated; } >> "$t" || listed=no
+    fi
+    if [ "$listed" = no ]; then : > "$t"; printf '%s\n' "${d##*/}" >> "$unread"; fi
   fi
   # Only a numeric creatordate counts. refs/rad/sigrefs points at a blob with no creatordate,
   # so awk reads its OBJECT ID as field 1, and that id reaching an arithmetic test would leave
-  # every age rule unable to judge the repo. --sort keeps the dated refs in order, so the first
-  # is the oldest and the last the newest. The length bound stops an all-decimal object id
-  # passing as a 30-digit date. 0 is reserved for refs that would not list with dates. A date
-  # over a week past this seed's clock is dropped, or a ref dated 3000 keeps the repo active and
-  # out of rules B and C for good; a week covers a fast clock.
+  # every age rule unable to judge the repo. The length bound stops an all-decimal object id
+  # passing as a 30-digit date. 0 is reserved for a repo with no refs, or whose dates could not
+  # be read. A date over a week past this seed's clock is dropped, or a ref dated 3000 keeps the
+  # repo active and out of rules B and C for good; a week covers a fast clock.
   # Refs that list with no usable date print "u", which the run replaces with the day it first
   # saw the repo, or commits dated 1970 would keep the repo out of rules D and F and count it
   # against the scan guard.
@@ -4087,7 +4112,9 @@ for d; do
   # The signed refs themselves go to a file per worker, for spare_reason.
   read -r birth last signed < <(awk -v ahead=$(( now + 7 * 86400 )) \
       -v rid="${d##*/}" -v sigrefs="$sigrefs_dir/$$" '
-      $1 ~ /^[1-9][0-9]*$/ && length($1) <= 11 && $1 + 0 <= ahead { if (b == "") b = $1; l = $1 }
+      $1 ~ /^[1-9][0-9]*$/ && length($1) <= 11 && $1 + 0 <= ahead {
+        if (b == "" || $1 + 0 < b + 0) b = $1
+        if ($1 + 0 > l + 0) l = $1 }
       $NF ~ /^refs\/namespaces\/[^\/]+\/refs\/rad\/sigrefs$/ {
         split($NF, p, "/"); signed = signed " " p[3]
         print rid "\t" $(NF-1) " " $NF >> sigrefs }
@@ -4155,7 +4182,7 @@ LIFE
 } > "$tmp/life.sh"
 : > "$tmp/profiles"   # rid, for every repo that has the profile payload or may have it
 mkdir "$tmp/sigrefs.d" "$tmp/headless.d"; : > "$tmp/headless.d/none"
-: > "$tmp/oversized"; : > "$tmp/life-unread"; : > "$tmp/malformed"
+: > "$tmp/oversized"; : > "$tmp/life-unread"
 progress_start "activity" "$nrepos" "$tmp/lives"
 find "$STORAGE" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 2>>"$scanerr" \
   > "$tmp/life-dirs" || true
@@ -5167,8 +5194,6 @@ while read -r r; do [ -n "$r" ] && EXCL[$r]=1; done < "$tmp/excluded"
 declare -A PARDON=()
 while read -r r; do [ -n "$r" ] && PARDON[$r]=1; done < "$tmp/undo-pardoned"
 while read -r r; do [ -n "$r" ] && SCANFAIL[$r]=1; done < "$tmp/scanfail"
-declare -A MALFORMED=()   # repos with a commit or tag git reads and cannot parse
-while read -r r; do [ -n "$r" ] && MALFORMED[$r]=1; done < "$tmp/malformed"
 while read -r r; do [ -n "$r" ] && SPAM[$r]=1; done < "$tmp/spam"
 # When this seed first saw each repo. Every date inside a repo is the pusher's to set, so a
 # spammer who rewrites their refs resets the ages rules D and F measure. This ledger is out of
@@ -5881,7 +5906,6 @@ seeded_warn() {
     "$(head -c 200 "$tmp/seed-err" | LC_ALL=C tr -c '[:print:]' ' ')"
 }
 declare -A SEEDED=()
-: > "$tmp/malformed-kept"   # rid, for every repo left alone over a commit or tag git cannot parse
 : > "$tmp/seeded-kept"   # rid \t name, for every repo rules B and C left for its policy
 if [ "$undo_default" != allow ] && [ "$space_rules" = 1 ] && { rule_on B || rule_on C; }; then
   if seeded_now > "$tmp/seeded"; then
@@ -5904,7 +5928,7 @@ not_seeded_by_name() {
 : > "$tmp/plan"   # rid \t size \t seeds \t life \t reason \t name \t age_from \t near
 : > "$tmp/check-judged"
 : > "$tmp/media-review"
-nblind=0; nfresh=0; nnoage=0; nmalformed=0
+nblind=0; nfresh=0; nnoage=0
 : > "$tmp/deny-kept"        # rid \t why, for every denied repo an exclusion kept
 : > "$tmp/deny-nids-kept"   # listed identities that delegate one of those kept repos
 : > "$tmp/deny-why"         # rid \t why, for every denied repo in the plan
@@ -5975,13 +5999,7 @@ while IFS=$'\t' read -r rid sz mt life birth; do
   # Freshness before age: a repo mid-fetch has no refs yet and would count as ageless against
   # the scan guard below.
   [ "$mt" -ge "$fresh_cut" ] && { nfresh=$((nfresh+1)); continue; }   # in-flight fetch
-  # Unknown age: leave it.
-  if [ "$life" = 0 ]; then
-    if [ -n "${MALFORMED[$rid]:-}" ]; then
-      nmalformed=$((nmalformed+1)); printf '%s\n' "$rid" >> "$tmp/malformed-kept"
-    else nnoage=$((nnoage+1)); fi
-    continue
-  fi
+  [ "$life" = 0 ] && { nnoage=$((nnoage+1)); continue; }               # unknown age: leave it
   # A check calls a repo ok only when it reached the rules below.
   [ "$CMD" != check-mine ] || printf '%s\n' "$rid" >> "$tmp/check-judged"
 
@@ -6011,7 +6029,8 @@ while IFS=$'\t' read -r rid sz mt life birth; do
   if [ "$is_junk" = 1 ] && rule_on A && [ "$life" -lt "$junk_cut" ] \
      && [ "$seeds" -ge "$JUNK_MIN_SEEDS" ]; then
     gap=$(import_gap "$rid")
-    if [ -z "$gap" ]; then printf '%s\n' "$rid" >> "$tmp/import-blind"
+    # It may be an import, and a word in a name is too weak a sign to prune one on.
+    if [ -z "$gap" ]; then printf '%s\n' "$rid" >> "$tmp/import-blind"; is_junk=0
     elif [ "$gap" -gt "$import_cut" ]; then is_import=1; fi
   fi
   is_big=0; [ "$sz" -gt "$abscut" ] && [ "$sz" -ge "$relcut" ] && is_big=1
@@ -6100,22 +6119,21 @@ while IFS=$'\t' read -r rid sz mt life birth; do
 done < "$tmp/repos"
 
 # A scan that missed much of storage gives a small plan, which reads like good news, so refuse.
-# Three ways to miss a repo: it vanished mid-walk, find or du failed on it, or its refs would
-# not list, leaving it ageless. Ageless counts at the same limit as the others. It is no
-# background rate: four weekly runs over a 12.5k-repo seed each reported zero.
-# A repo ageless over a malformed commit was read, so it is no sign of a broken scan.
+# Three ways to miss a repo: it vanished mid-walk, find or du failed on it, or it is ageless,
+# because its refs would not list or point at a missing or damaged object. Ageless counts at the
+# same limit as the others. It is no background rate: four weekly runs over a 12.5k-repo seed
+# each reported zero.
 skipped=""
 [ "$nblind" = 0 ] || skipped="$skipped, $nblind unreadable"
 [ "$nnoage" = 0 ] || skipped="$skipped, $nnoage with no readable refs"
-[ "$nmalformed" = 0 ] || skipped="$skipped, $nmalformed with a malformed commit or tag"
 [ "$nfresh" = 0 ] \
   || skipped="$skipped, $nfresh written in the last $(count "$FRESH_GUARD_DAYS" day days)"
 [ -z "$skipped" ] || echo "# skipped ${skipped#, }"
-# A failed history read makes rule A treat the repo as not imported. Named for a hand check.
+# Named, so a person can check them.
 nimportblind=$(wc -l < "$tmp/import-blind")
 if [ "$nimportblind" -gt 0 ]; then
   echo "# WARN could not read the commit dates of $nimportblind junk-named repo(s), so the" \
-       "junk-name rule (A) treats them as not imported:" >&2
+       "junk-name rule (A) left them alone:" >&2
   head -n "$top_evidence" "$tmp/import-blind" | sed 's/^/#   /' >&2
   [ "$nimportblind" -gt "$top_evidence" ] \
     && echo "#   ...and $((nimportblind - top_evidence)) more (PLAN_FULL=1 lists them)" >&2
@@ -6145,14 +6163,6 @@ blind=$(( vanished + nblind + nnoage ))
        "ahead over a storage that is genuinely like this: MAX_SCAN_FAIL_PCT=<percent>." >&2
   exit 5
 }
-# Named, since no rule prunes these and only a person can.
-if [ "$nmalformed" -gt 0 ]; then
-  echo "# WARN $nmalformed of $nrepos repos have a malformed commit or tag, so git cannot date" \
-       "them and no rule prunes them. One you list in $DENY_FILE is still pruned:" >&2
-  head -n "$top_evidence" "$tmp/malformed-kept" | sed 's/^/#   rad:/' >&2
-  [ "$nmalformed" -le "$top_evidence" ] \
-    || echo "#   ...and $((nmalformed - top_evidence)) more (PLAN_FULL=1 lists them)" >&2
-fi
 
 # -------------------------------------------------------------------------------------- report
 sort -t$'\t' -k2,2nr "$tmp/plan" > "$tmp/plan.sorted"

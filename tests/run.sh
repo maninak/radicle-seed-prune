@@ -953,6 +953,7 @@ for ref in $(GIT_DIR="$STORAGE/zspam1" git for-each-ref --format='%(refname)'); 
       GIT_AUTHOR_DATE="@0 +0000" GIT_COMMITTER_DATE="@0 +0000" \
       git commit-tree -m m "$ref^{tree}")
   GIT_DIR="$STORAGE/zspam1" git update-ref "$ref" "$c"
+  c1970=$c
 done
 touch -d "10 days ago" "$STORAGE/zspam1"
 mkdir -p "$AUDIT_DIR"
@@ -972,6 +973,16 @@ plan_e=$(run)
 grep -qE '^ztwoyr3 .* stale ' <<<"$plan_e" \
   && ok "a ref dated far ahead does not keep a repo looking active" \
   || no "a ref dated in the year 3000 shielded a stale repo"
+# With a malformed commit among them, the dates come from the raw objects, which have none either.
+GIT_DIR="$STORAGE/zspam1" git cat-file commit "$c1970" | sed '1a parent x' \
+  | GIT_DIR="$STORAGE/zspam1" git hash-object -t commit -w --literally --stdin \
+  > "$STORAGE/zspam1/refs/heads/malformed"
+touch -d "10 days ago" "$STORAGE/zspam1"
+plan_e=$(run)
+{ grep -qE '^zspam1 .* spam-batch ' <<<"$plan_e" \
+    && ! grep -qE '[1-9][0-9]* with no readable refs' <<<"$plan_e"; } \
+  && ok "a malformed commit does not hide a repo with no usable date" \
+  || no "a malformed commit beside refs dated 1970 left a spam repo ageless"
 
 
 build_fixture; assert_isolated
@@ -1060,6 +1071,17 @@ plan=$(run)
 grep -qE "^zbar8 .*junk-name +[^ ]*import" <<<"$plan" \
   && ok "rule A prunes a repo 12 days short of an import, marked near" \
   || no "rule A spared a repo under IMPORT_SPARE_DAYS, or did not mark it near"
+# A malformed commit on a repo's own branch hides how far its history goes back. The word in the
+# name is then too weak a sign, since the repo may be an import.
+GIT_DIR="$STORAGE/zbar8" git cat-file commit master | sed '1a parent x' \
+  | GIT_DIR="$STORAGE/zbar8" git hash-object -t commit -w --literally --stdin \
+  > "$STORAGE/zbar8/refs/heads/malformed"
+touch -d "10 days ago" "$STORAGE/zbar8"
+plan=$(run)
+{ ! has "$plan" "zbar8" && grep -q "commit dates of 1 junk-named repo(s)" <<<"$plan" \
+    && grep -qx '#   zbar8' <<<"$plan"; } \
+  && ok "rule A leaves a junk-named repo alone when its history does not read, and names it" \
+  || no "rule A pruned a junk-named repo whose history does not read"
 
 
 build_fixture; assert_isolated
@@ -2050,12 +2072,12 @@ out=$(RSP_NO_ROUTING=1 DISK_AWARE=0 "$SCRIPT" 2>&1); rc=$?
   && ok "empty routing table aborts (exit 5, no plan)" \
   || no "empty routing aborts (got exit $rc)"
 
-# --- a ref listing cut short, as by a full /tmp, is no evidence --- It is sorted oldest first,
-# so what is lost is the newest activity and the repo would read as long abandoned.
+# --- a ref listing cut short, as by a full /tmp, is no evidence --- What is lost may be the
+# newest activity, and the repo would then read as long abandoned.
 build_fixture; assert_isolated
 mkdir "$ROOT/cutrefs"
 printf '%s\n' '#!/bin/sh' \
-  'case "$GIT_DIR $*" in *zfresh4\ for-each-ref\ --sort*)' \
+  'case "$GIT_DIR $*" in *"zfresh4 for-each-ref --format=%(creatordate"*)' \
   '  echo "1500000000 $(printf "%040d" 1) refs/heads/master"; exit 1 ;; esac' \
   "exec $(command -v git) \"\$@\"" > "$ROOT/cutrefs/git"; chmod +x "$ROOT/cutrefs/git"
 plan=$(PATH="$ROOT/cutrefs:$PATH" DISK_AWARE=0 RULES=C run)
@@ -2087,8 +2109,8 @@ grep -qE '^# WARN [0-9]+ scan error' <<<"$out" \
   || no "unreadable repo excluded from plan, or a repo its paths name with it"
 
 # Every heartwood repo's refs/rad/sigrefs points at a blob, which has no creatordate, so
-# `for-each-ref --sort=creatordate` lists it first with an empty date and its object id
-# lands in the date field. Rules D and F then compare a hex string and spare the repo.
+# `for-each-ref` lists it with an empty date and its object id lands in the date field. Rules D
+# and F then compare a hex string and spare the repo.
 build_fixture; assert_isolated
 blob=$(printf 'sigrefs\n' | GIT_DIR="$STORAGE/zmediaone" git hash-object -w --stdin)
 GIT_DIR="$STORAGE/zmediaone" git update-ref refs/rad/sigrefs "$blob"
@@ -2225,35 +2247,110 @@ for r in zjunk1 zbig2 zbar8; do chmod 755 "$STORAGE/$r"; done
   && ok "blind scan aborts instead of reporting a small plan" \
   || no "blind scan aborts (got exit $rc)"
 
-# --- a malformed commit is no blind scan --- git reads the repo and names the commit it cannot
-# parse, so three such repos leave a run going, and out of the plan. An object that is gone is
-# a broken disk's sign, and still stops it.
-for r in zjunk1 zbig2 zbar8; do
-  GIT_DIR="$STORAGE/$r" git cat-file commit master | sed '1a parent x' \
-    | GIT_DIR="$STORAGE/$r" git hash-object -t commit -w --literally --stdin \
-    > "$STORAGE/$r/refs/heads/malformed"
-  touch -d "10 days ago" "$STORAGE/$r"
+# --- a commit git cannot date does not hide a repo's age --- git lists no dates at all over one
+# commit it cannot parse, and any peer can push one. The dates are then read from the raw objects.
+three="zjunk1 zbig2 zbar8"
+days_ago() { date -d "$1 days ago" +%s; }
+settle() { for r in $three; do touch -d "10 days ago" "$STORAGE/$r"; done; }
+scan() { settle; DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 MAX_SCAN_FAIL_PCT=1 "$SCRIPT" 2>&1; }
+# The size is left out, since an added commit counts towards it.
+rows() { awk '/^(zjunk1|zbig2|zbar8) / { $2 = ""; print }' <<<"$1" | sort; }
+# Points a branch of a peer who is no delegate at the object id on stdin.
+peer_branch() {   # $1 = rid, $2 = branch
+  mkdir -p "$STORAGE/$1/refs/namespaces/z6Mkstranger/refs/heads"
+  cat > "$STORAGE/$1/refs/namespaces/z6Mkstranger/refs/heads/$2"
+}
+# Writes a copy of a repo's master with the committer date $2, and prints its id. A third
+# argument is a sed script that changes the copy further.
+raw_commit() {
+  GIT_DIR="$STORAGE/$1" git cat-file commit master \
+    | sed -e "s/^\(committer .*\) [0-9]* +0000$/\1 $2 +0000/" -e "${3:-}" \
+    | GIT_DIR="$STORAGE/$1" git hash-object -t commit -w --literally --stdin
+}
+malformed() { raw_commit "$1" "$(days_ago "$2")" '1a parent x' | peer_branch "$1" malformed; }
+before=$(scan)
+for r in $three; do malformed "$r" 4000; done
+GIT_DIR="$STORAGE/zjunk1" git for-each-ref --format='%(creatordate:unix)' >/dev/null 2>&1 \
+  && no "git parsed the malformed commit, so this section tests nothing"
+out=$(scan); rc=$?
+{ [ "$rc" = 0 ] && [ "$(rows "$before" | wc -l)" -ge 2 ] \
+    && [ "$(rows "$out")" = "$(rows "$before")" ]; } \
+  && ok "repos with a malformed commit get the verdict they had without it" \
+  || no "a malformed commit changed a verdict (got exit $rc)"
+
+# Whatever holds the newest date still counts beside a malformed commit.
+newest_counts() {   # $1 = what holds it. Its ref is set by now, and removed here.
+  out=$(scan)
+  { has "$before" zjunk1 && has "$out" zbar8 && ! has "$out" zjunk1; } \
+    && ok "$1 beside a malformed commit counts as activity" \
+    || no "$1 beside a malformed commit did not count as activity"
+}
+malformed zjunk1 1
+newest_counts "a recent date in the malformed commit itself"
+malformed zjunk1 4000
+raw_commit zjunk1 "$(days_ago 1)" > "$STORAGE/zjunk1/refs/heads/recent"
+newest_counts "a recent commit"
+raw_commit zjunk1 "$(days_ago 1)" "\$a $(head -c 100000 /dev/zero | tr '\0' x)" \
+  > "$STORAGE/zjunk1/refs/heads/recent"
+newest_counts "a recent commit with a 100 KB message"
+rm "$STORAGE/zjunk1/refs/heads/recent"
+GIT_DIR="$STORAGE/zjunk1" GIT_COMMITTER_DATE="@$(days_ago 1) +0000" \
+  git -c user.name=a -c user.email=a@b tag -a -m recent recent master
+newest_counts "a recent tag"
+rm "$STORAGE/zjunk1/refs/tags/recent"
+
+# A disk that fills while the dates are written loses the newest, so none of them may count.
+mkdir -p "$ROOT/shortcat"
+cat > "$ROOT/shortcat/cat" <<EOF
+#!/usr/bin/env bash
+if [ \$# = 1 ] && head -n 1 "\$1" 2>/dev/null | grep -qxE '[0-9]{8,11}'; then
+  head -n 1 "\$1"; exit 1
+fi
+exec $(command -v cat) "\$@"
+EOF
+chmod +x "$ROOT/shortcat/cat"
+out=$(PATH="$ROOT/shortcat:$PATH" scan); rc=$?
+{ [ "$rc" = 5 ] && grep -q ' 3 with no readable refs\.' <<<"$out"; } \
+  && ok "dates cut short by a full disk are not used" \
+  || no "dates cut short by a full disk aged a repo (got exit $rc)"
+
+# git reads a commit dated before 1970, and stops when asked to sort by its date.
+for r in $three; do
+  rm "$STORAGE/$r/refs/namespaces/z6Mkstranger/refs/heads/malformed"
+  raw_commit "$r" -5 | peer_branch "$r" negative
 done
-out=$(DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 MAX_SCAN_FAIL_PCT=1 "$SCRIPT" 2>&1); rc=$?
-{ [ "$rc" = 0 ] && grep -q '^# skipped .*3 with a malformed commit or tag' <<<"$out" \
-    && grep -q "^# WARN 3 of $NREPOS repos have a malformed commit or tag" <<<"$out" \
-    && grep -qx '#   rad:zjunk1' <<<"$out" \
-    && grep -q '# PLAN ' <<<"$out" && has "$out" ztwoyr3 \
-    && ! has "$out" zjunk1 && ! has "$out" zbig2 && ! has "$out" zbar8; } \
-  && ok "repos with a malformed commit are left alone and named, and the run goes on" \
-  || no "repos with a malformed commit stopped the run, or were planned (got exit $rc)"
-for r in zjunk1 zbig2 zbar8; do
-  echo 1234567890123456789012345678901234567890 > "$STORAGE/$r/refs/heads/malformed"
-  touch -d "10 days ago" "$STORAGE/$r"
+GIT_DIR="$STORAGE/zjunk1" git for-each-ref --sort=creatordate >/dev/null 2>&1 \
+  && no "git sorted the negative date, so the next test shows nothing"
+out=$(scan); rc=$?
+{ [ "$rc" = 0 ] && [ "$(rows "$out")" = "$(rows "$before")" ]; } \
+  && ok "repos with a commit dated before 1970 get the verdict they had without it" \
+  || no "a commit dated before 1970 changed a verdict (got exit $rc)"
+
+# The newest date counts wherever it is listed. As text, 999999999 (in 2001) sorts after any date
+# of today, so comparing dates as text would make an active repo look abandoned.
+raw_commit zfresh4 999999999 | peer_branch zfresh4 from2001
+raw_commit zfresh4 "$(days_ago 4)" > "$STORAGE/zfresh4/refs/heads/also-recent"
+touch -d "10 days ago" "$STORAGE/zfresh4"
+{ ! has "$before" zfresh4 && ! has "$(scan)" zfresh4; } \
+  && ok "a commit from 2001 does not make an active repo look abandoned" \
+  || no "a commit from 2001 put an active repo in the plan"
+rm -r "$STORAGE/zfresh4/refs/namespaces/z6Mkstranger" "$STORAGE/zfresh4/refs/heads/also-recent"
+
+# An object that is gone is a broken disk's sign, and may be the newest one, so those repos are
+# left alone and stop the run.
+for r in $three; do
+  echo 1234567890123456789012345678901234567890 | peer_branch "$r" missing
 done
-out=$(DISK_AWARE=0 ABS_SIZE_FLOOR_MB=1 MAX_SCAN_FAIL_PCT=1 "$SCRIPT" 2>&1); rc=$?
-for r in zjunk1 zbig2 zbar8; do
-  rm "$STORAGE/$r/refs/heads/malformed"; touch -d "10 days ago" "$STORAGE/$r"
+for with in "a missing commit" "a malformed and a missing commit"; do
+  [ "$with" = "a missing commit" ] || for r in $three; do malformed "$r" 4000; done
+  out=$(scan); rc=$?
+  { [ "$rc" = 5 ] && grep -q ' 3 with no readable refs\.' <<<"$out" \
+      && ! grep -q '# PLAN ' <<<"$out"; } \
+    && ok "repos with $with stop the run" \
+    || no "repos with $with gave a plan (got exit $rc)"
 done
-{ [ "$rc" = 5 ] && grep -q ' 3 with no readable refs\.' <<<"$out" \
-    && ! grep -q '# PLAN ' <<<"$out"; } \
-  && ok "repos with a missing commit stop the run" \
-  || no "repos with a missing commit gave a plan (got exit $rc)"
+for r in $three; do rm -r "$STORAGE/$r/refs/namespaces/z6Mkstranger"; done
+settle
 
 # --- a walk in the scan can fail mid-flight without ending the run --- A busy seed
 # changes under find, and a failing find must not end the run before it prints anything.
